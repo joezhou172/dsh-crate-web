@@ -21,35 +21,39 @@ class BuildContract(unittest.TestCase):
         from windows_terminal_directory import prepare_directory, OWNER_ACCESS
 
         def directory_acl(path):
-            # 独立读取实际所有者和 ACL，不从被测函数的返回值推断权限。
+            # 通过系统 .NET 独立读取所有者和 ACL，避免依赖运行器的 PowerShell 模块路径。
             command = """
                 $ErrorActionPreference = 'Stop'
-                $acl = Get-Acl -LiteralPath $env:CRATE_TEST_DIR
+                $acl = [IO.Directory]::GetAccessControl($env:CRATE_TEST_DIR)
                 $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
                 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-                @{ callerOwns = $owner.Equals($user); sddl = $acl.Sddl } | ConvertTo-Json -Compress
+                [Console]::WriteLine($owner.Equals($user))
+                [Console]::WriteLine([Convert]::ToBase64String($acl.GetSecurityDescriptorBinaryForm()))
             """
-            return json.loads(subprocess.check_output(
+            owned, descriptor = subprocess.check_output(
                 ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
                 env={**os.environ, 'CRATE_TEST_DIR': str(path)},
                 timeout=30,
-            ))
+            ).splitlines()
+            self.assertIn(owned, (b'True', b'False'))
+            self.assertTrue(descriptor)
+            return owned == b'True', descriptor
 
         with tempfile.TemporaryDirectory() as tmp:
             scope = Path(tmp).resolve()
             probe, target = scope / 'probe', scope / 'new'
             probe.mkdir()
-            default_acl = directory_acl(probe)
-            if default_acl['callerOwns']:
+            caller_owns, default_acl = directory_acl(probe)
+            if caller_owns:
                 result = prepare_directory(target, scope)
                 self.assertEqual(result['ownerOnlyMask'], hex(OWNER_ACCESS))
                 self.assertFalse(result['otherPrincipalsGranted'])
-                self.assertTrue(directory_acl(target)['callerOwns'])
+                self.assertTrue(directory_acl(target)[0])
             else:
                 # 某些 Windows 运行账户创建的目录归组所有，此时必须拒绝且不改 ACL。
                 with self.assertRaisesRegex(ValueError, '新目录所有者不是当前调用者'):
                     prepare_directory(target, scope)
-                self.assertTrue(directory_acl(target) == default_acl, '拒绝后应保留新目录的默认权限')
+                self.assertTrue(directory_acl(target) == (False, default_acl), '拒绝后应保留新目录的默认权限')
             with self.assertRaisesRegex(ValueError, '尚不存在'):
                 prepare_directory(target, scope)
             with self.assertRaisesRegex(ValueError, 'scope 内'):
