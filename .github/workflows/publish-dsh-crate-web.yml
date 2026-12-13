@@ -1,5 +1,8 @@
-name: 手动发布 DSH Crate Preview
+name: DSH Crate Preview 校验与 npm 发布
+run-name: ${{ github.event_name == 'release' && format('GitHub Release · {0}', github.event.release.tag_name) || format('{0} · dsh-crate-web@{1}', inputs.publish && '请求发布 npm preview' || '仅校验，不发布', inputs.version) }}
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -11,23 +14,34 @@ on:
         required: true
         type: string
       publish:
-        description: 实际发布；关闭时仅校验
+        description: 发布到 npm 的 preview 渠道（默认关闭，仅校验）
         required: true
         default: false
         type: boolean
 permissions:
   contents: read
 concurrency:
-  group: crate-npm-manual-release
-  cancel-in-progress: false
+  group: crate-npm-preview
+  queue: max
 jobs:
   validate:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'joezhou172/dsh-crate-web' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && github.event.action == 'published' &&
+        github.event.release.prerelease == true && github.event.release.draft == false &&
+        startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-preview.')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      source: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.candidate.outputs.version }}
+      sha256: ${{ steps.candidate.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
+        id: source
         with:
+          ref: ${{ github.event_name == 'release' && 'refs/heads/main' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
@@ -39,19 +53,22 @@ jobs:
           python-version: '3.14'
       - name: 回归测试 npm 发布后的下载与校验
         run: node --test tests/verify_published_release.mjs
-      - name: 核对发布输入与对应 Git 标签中的插件、Core 和 Skill 版本
+      - name: 核对触发来源并锁定版本和制品摘要
+        id: candidate
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           EXPECTED_SHA256: ${{ inputs.sha256 }}
-        run: |
-          python scripts/manual-release.py inputs
-          python -B scripts/check_version.py --tag "v${RELEASE_VERSION}"
+        run: python scripts/manual-release.py inputs --github-output "$GITHUB_OUTPUT"
+      - name: 核对 Git 标签中的插件、Core 和 Skill 版本
+        env:
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+        run: python -B scripts/check_version.py --tag "v${RELEASE_VERSION}"
       - name: 校验输入并下载已验收的预发布制品
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_VERSION: ${{ inputs.version }}
-          EXPECTED_SHA256: ${{ inputs.sha256 }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          EXPECTED_SHA256: ${{ steps.candidate.outputs.sha256 }}
         run: |
           python -m unittest discover -s tests -p test_manual_release.py
           mkdir -p release
@@ -61,15 +78,35 @@ jobs:
         run: |
           mkdir -p work
           node scripts/release_consumer.mjs "$(node -p "'release/' + JSON.parse(require('fs').readFileSync('release/audit.json')).filename")" work/clean-consumer
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: checked-preview
           path: release/
           if-no-files-found: error
           retention-days: 7
+      - name: 仅校验时也回读已上传的制品
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == false
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: checked-preview
+          path: work/checked-preview
+          digest-mismatch: error
+      - name: 只读核对 npm 已有版本并说明本次仅校验
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == false
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          EXPECTED_SHA256: ${{ steps.candidate.outputs.sha256 }}
+        run: |
+          echo '制品校验及空环境安装通过。本次未勾选发布，未发布到 npm。' >> "$GITHUB_STEP_SUMMARY"
+          node scripts/npm-release.mjs --check-only work/checked-preview | tee -a "$GITHUB_STEP_SUMMARY"
   publish:
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true
+    if: >-
+      needs.validate.result == 'success' && needs.validate.outputs.source != '' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true) ||
+       (github.event_name == 'release' && github.event.action == 'published' &&
+        github.event.release.prerelease == true && github.event.release.draft == false))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -78,23 +115,26 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.validate.outputs.source }}
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: checked-preview
           path: release
+          digest-mismatch: error
       - name: 使用可信发布，仅更新 preview 标签
         env:
-          EXPECTED_SHA256: ${{ inputs.sha256 }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_SHA256: ${{ needs.validate.outputs.sha256 }}
           NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private == false }}
         run: node scripts/npm-release.mjs release
       - name: 下载注册表制品并核对发布前哈希
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          EXPECTED_SHA256: ${{ inputs.sha256 }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_SHA256: ${{ needs.validate.outputs.sha256 }}
         run: node scripts/verify-published-release.mjs
