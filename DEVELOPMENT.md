@@ -19,7 +19,25 @@ python -B scripts/check_version.py --tag v0.1.2-preview.27
 
 面向 `main` 的 PR 和 `main` 上的新提交都会运行 [Crate CI](.github/workflows/ci.yml)。它在 Windows 上用 Python 3.14 和 Node.js 24 检查版本与提交内容，执行 Python 测试和可独立运行的 Node 测试。缺少精确宿主、pnpm 或运行时夹具而跳过的用例仍属未测。真实 DSH 兼容性需要单独验收。
 
-[手动发布](.github/workflows/publish-dsh-crate-web.yml) 只从 `main` 触发。验证任务先获取标签，将输入的完整版本与该标签所指提交中的包、Core、Skill 逐项比对。缺标签或版本不符会在下载制品前停止。随后仍须核验预先验收的 SHA-256、包内容和空环境安装结果。勾选发布才会进入 npm 发布步骤，渠道保持 `preview`。
+### 从 GitHub 预发布版自动发布
+
+发布预发布版即确认维护者已经在本机验收了所附的插件包。该操作将触发 [npm 发布工作流](.github/workflows/publish-dsh-crate-web.yml)，通过检查后自动更新 npm 的 `preview` 渠道。普通提交、PR、单独推送标签、保存草稿、编辑说明和发布正式版都不会触发 npm 写入。
+
+1. 将版本改动合并至 `main`，从包含此工作流的主线提交创建 `vX.Y.Z-preview.N` 标签。插件、Core 与排障 Skill 必须使用同一版本。
+2. 在 GitHub 创建 Release 草稿，选择该标签、勾选预发布版，先上传已验收的 `dsh-crate-web-X.Y.Z-preview.N.tgz` 及配套桌面组件。将本机 TGZ 的 SHA-256 与 GitHub 记录的摘要核对一致，再发布草稿。
+3. 查看 [Actions](https://github.com/joezhou172/dsh-crate-web/actions/workflows/publish-dsh-crate-web.yml)。工作流读取发布事件中该文件的 SHA-256，确认标签未移动且属于主线，核对源码版本，再下载、扫描并在空环境安装同一制品。通过后用相同的主线脚本和已校验的制品执行 npm 可信发布，最后从注册表重新下载并核对字节。
+
+同版本同制品会跳过重复发布，不移动渠道。同版本内容不同、渠道可能回退、文件缺失或摘要不符时会停止。npm 的 `latest` 保持不变。发布成功后注册表可能短暂返回 404，先查看重试的最终结果。
+
+使用 GitHub 界面或以维护者身份运行 GitHub CLI 发布。GitHub 的[事件触发规则](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)会阻止其他工作流使用默认 `GITHUB_TOKEN` 创建的 Release 触发后续发布。发布时缺附件、事后才上传、事件缺摘要或使用旧工作流标签时，请先核对原始验收包，再走手动入口。
+
+### 手动校验与补发
+
+在同一工作流选择 `Run workflow`，分支选 `main`，填写不带 `v` 的完整 Preview 版本和本机已验收 tgz 的 SHA-256。手动入口也会核对对应标签、制品及空环境安装结果。
+
+默认只校验。Actions 标题显示“仅校验，不发布”，`publish` 作业显示 `Skipped` 属于预期。校验作业会回读上传至 Actions 的制品，核对 npm 上的版本和内容，并将结果写入运行摘要。只读查询无法验证 npm 写入权限。
+
+确认需要补发时重新运行并勾选发布选项。保留既有可信发布工作流文件名和仓库身份，只有实际发布作业获得 OIDC 权限。不要在仓库中添加 npm 长期令牌。
 
 ## 历史标签注意事项
 

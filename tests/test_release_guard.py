@@ -96,10 +96,42 @@ assert.throws(()=>validateAudit({...audit,filename:'../outside'},hash,hash));
         self.assertEqual(data.count("github.ref == 'refs/heads/main'"), 2)
         publish = data.split("\n  publish:\n", 1)[1]
         self.assertNotIn("npm pack", publish)
-        self.assertIn("actions/download-artifact@v4", publish)
+        self.assertIn("actions/download-artifact@", publish)
         self.assertIn("EXPECTED_SHA256", publish)
         self.assertIn("github.event.repository.private == false", publish)
         self.assertNotIn("NODE_AUTH_TOKEN:", data)
+
+    def test_manual_check_is_distinct_from_a_publish_request(self):
+        data = (ROOT / ".github/workflows/publish-dsh-crate-web.yml").read_text(encoding="utf-8")
+        title = next((line for line in data.splitlines() if line.startswith("run-name:")), "")
+        self.assertIn("inputs.publish", title)
+        self.assertIn("仅校验", title)
+        self.assertIn("inputs.version", title)
+        validate, publish = data.split("\n  publish:\n", 1)
+        self.assertIn("default: false", validate)
+        self.assertIn("GITHUB_STEP_SUMMARY", validate)
+        self.assertIn("未发布到 npm", validate)
+        self.assertNotIn("id-token: write", validate)
+        self.assertIn("id-token: write", publish)
+        self.assertNotIn("npm-release.mjs release", validate)
+        self.assertIn("node scripts/npm-release.mjs --check-only work/checked-preview", validate)
+
+    def test_check_only_exercises_the_same_node24_artifact_transfer_as_publish(self):
+        data = (ROOT / ".github/workflows/publish-dsh-crate-web.yml").read_text(encoding="utf-8")
+        validate, publish = data.split("\n  publish:\n", 1)
+        self.assertRegex(validate, r"actions/upload-artifact@[0-9a-f]{40}  # v7\.\d+\.\d+")
+        download = next(line.strip().removeprefix("- ") for line in publish.splitlines()
+                        if "actions/download-artifact@" in line)
+        self.assertRegex(download, r"actions/download-artifact@[0-9a-f]{40}  # v8\.\d+\.\d+")
+        self.assertIn(download, validate)
+        self.assertLess(validate.index("actions/upload-artifact@"), validate.index(download))
+        self.assertLess(validate.index(download), validate.index("--check-only"))
+        for job in (validate, publish):
+            transfer = job.split(download, 1)[1].split("\n      - ", 1)[0]
+            self.assertIn("name: checked-preview", transfer)
+            self.assertIn("digest-mismatch: error", transfer)
+        self.assertIn("path: work/checked-preview", validate)
+        self.assertIn("path: release", publish)
 
     def test_release_requires_source_tag_before_downloading_the_artifact(self):
         data = (ROOT / ".github/workflows/publish-dsh-crate-web.yml").read_text(encoding="utf-8")
@@ -111,6 +143,30 @@ assert.throws(()=>validateAudit({...audit,filename:'../outside'},hash,hash));
         self.assertEqual(positions, sorted(positions))
         self.assertIn("needs: validate", publish)
         self.assertIn("inputs.publish == true", publish)
+
+    def test_published_preview_only_uses_validated_inputs_and_the_same_main_snapshot(self):
+        data = (ROOT / ".github/workflows/publish-dsh-crate-web.yml").read_text(encoding="utf-8")
+        trigger, jobs = data.split("\njobs:\n", 1)
+        self.assertIn("  release:\n    types: [published]", trigger)
+        self.assertNotIn("  push:", trigger)
+        self.assertNotIn("  pull_request:", trigger)
+        validate, publish = jobs.split("\n  publish:\n", 1)
+        for job in (validate, publish):
+            condition = job.split("runs-on:", 1)[0]
+            for guard in ("github.event_name == 'release'", "github.event.action == 'published'",
+                          "github.event.release.prerelease == true", "github.event.release.draft == false",
+                          "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'"):
+                self.assertIn(guard, condition)
+        self.assertIn("'refs/heads/main' || github.sha", validate)
+        self.assertIn("manual-release.py inputs --github-output", validate)
+        self.assertIn("steps.candidate.outputs.sha256", validate)
+        self.assertIn("steps.candidate.outputs.version", validate)
+        self.assertIn("ref: ${{ needs.validate.outputs.source }}", publish)
+        self.assertIn("needs.validate.outputs.version", publish)
+        self.assertIn("needs.validate.outputs.sha256", publish)
+        self.assertNotIn("inputs.version", publish)
+        self.assertNotIn("inputs.sha256", publish)
+        self.assertNotIn("github.event.release.body", data)
 
     def test_ci_has_no_publish_permissions_or_publication_commands(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
