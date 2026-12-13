@@ -42,6 +42,14 @@ jobs:
           "DSH_HOME=$dshHome" >> $env:GITHUB_ENV
       - name: 核对插件版本、说明和桌面组件
         run: python -B scripts/check_version.py
+      - name: 阻止提交仓库已忽略的本地文件
+        shell: pwsh
+        run: |
+          $ignored = @(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+          if ($LASTEXITCODE -ne 0) { throw '无法检查已跟踪的本地文件' }
+          if ($ignored.Count -gt 0) {
+            throw "提交中有 $($ignored.Count) 个文件命中仓库忽略规则。请在本地用 git ls-files -ci --exclude-per-directory=.gitignore 核对。"
+          }
       - name: 检查提交中包含的文件
         run: python -B scripts/release_guard.py git --revision HEAD
       - name: 运行 Python 单元测试

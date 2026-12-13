@@ -22,7 +22,24 @@ node_modules/
 Thumbs.db
 
 
-# Local agent scratch / never commit
+# 本地开发指引、工具配置和临时文件
+[Aa][Gg][Ee][Nn][Tt].md
+[Aa][Gg][Ee][Nn][Tt][Ss].md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.agents/
+.agent/
+.codex/
+.claude/
+.cursor/
+.cursorrules
+.windsurf/
+/.github/copilot-instructions.md
+/.github/agents/
+/.github/instructions/
+/.github/prompts/
 work/
 outputs/
 work_setup_homes.py
