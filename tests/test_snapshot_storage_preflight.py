@@ -17,7 +17,7 @@ class SnapshotStoragePreflightTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = Path(tmp.name).resolve()
         profile = fixture(root)
         self.home = root / "target"
         self.pack = root / "storage.dshcrate"

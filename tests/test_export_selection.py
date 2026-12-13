@@ -22,7 +22,7 @@ class ExportSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.profile = fixture(self.root)
         self.content = artifact(self.profile / "node_modules/fixture-plugin")
         self.npm = patch("dsh_pack.export._npm_command", return_value="fixture-npm"); self.npm.start(); self.addCleanup(self.npm.stop)

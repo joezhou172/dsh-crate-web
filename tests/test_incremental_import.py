@@ -53,7 +53,7 @@ class MergeTests(unittest.TestCase):
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        self.home = Path(self.temp.name).resolve()
         self.target = self.home / 'profiles' / 'target'; self.target.mkdir(parents=True)
         (self.target / 'config.json').write_text('original')
         self.prepared = self.target.parent / 'prepared'; self.prepared.mkdir()
