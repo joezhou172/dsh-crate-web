@@ -101,6 +101,29 @@ assert.throws(()=>validateAudit({...audit,filename:'../outside'},hash,hash));
         self.assertIn("github.event.repository.private == false", publish)
         self.assertNotIn("NODE_AUTH_TOKEN:", data)
 
+    def test_release_requires_source_tag_before_downloading_the_artifact(self):
+        data = (ROOT / ".github/workflows/publish-dsh-crate-web.yml").read_text(encoding="utf-8")
+        validate, publish = data.split("\n  publish:\n", 1)
+        steps = ["fetch-depth: 0", "manual-release.py inputs",
+                 'scripts/check_version.py --tag "v${RELEASE_VERSION}"',
+                 'gh release download "v${RELEASE_VERSION}"', "manual-release.py audit"]
+        positions = [validate.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("needs: validate", publish)
+        self.assertIn("inputs.publish == true", publish)
+
+    def test_ci_has_no_publish_permissions_or_publication_commands(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("pull_request:", ci)
+        self.assertIn("push:", ci)
+        self.assertIn("contents: read", ci)
+        self.assertIn("persist-credentials: false", ci)
+        for marker in ("pull_request_target:", "write-all", ": write", "secrets.",
+                       "npm publish", "npm-release.mjs release", "manual-release.py audit"):
+            self.assertNotIn(marker, ci)
+        for check in ("scripts/check_version.py", "unittest discover", "node --test"):
+            self.assertIn(check, ci)
+
     def test_publish_argument_is_unambiguously_a_local_tarball(self):
         node = """
 import {publishArguments} from './scripts/npm-release.mjs';

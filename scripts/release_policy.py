@@ -27,6 +27,13 @@ def validate_metadata(pkg, ref_type="", ref_name=""):
     return version
 
 
+def validate_source_versions(version, core_source, compat):
+    """工作区和历史标签共用同一套 Core、Skill 版本检查。"""
+    core_versions = re.findall(r'(?m)^__version__[ \t]*=[ \t]*[\'"]([^\'"\r\n]+)[\'"]', core_source)
+    if core_versions != [version] or compat["skillVersion"] != version:
+        raise ValueError("npm / Core / Skill 版本不一致")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pack-report", type=Path)
@@ -38,10 +45,8 @@ def main():
     core = ROOT / "core/dsh_pack"
     if not (core / "__main__.py").is_file():
         raise ValueError("发布仓库缺少权威 Core 源码")
-    core_version = re.search(r'__version__\s*=\s*[\'"]([^\'"]+)', (core / "_version.py").read_text(encoding="utf-8"))
     compat = json.loads((ROOT / "skills/dsh-crate-troubleshooting/compatibility.json").read_text(encoding="utf-8"))
-    if not core_version or core_version.group(1) != version or compat["skillVersion"] != version:
-        raise ValueError("npm / Core / Skill 版本不一致")
+    validate_source_versions(version, (core / "_version.py").read_text(encoding="utf-8"), compat)
     if a.pack_report:
         entries = json.loads(a.pack_report.read_text(encoding="utf-8"))
         if len(entries) != 1:

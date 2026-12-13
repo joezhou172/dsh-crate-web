@@ -1,0 +1,49 @@
+name: Crate 使用反馈
+description: 报告导出、导入、验证或桌面管理问题
+title: "[Crate] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开反馈。请先删除密钥、令牌、个人路径和会话内容，不要附上完整环境包、凭据文件或未脱敏的诊断报告。
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 发生问题的阶段
+      options:
+        - 安装或启动
+        - 导出或预览
+        - 检查或预检
+        - 导入新环境
+        - 增量导入或快照恢复
+        - 验证或重启
+        - 桌面管理
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境和准确版本
+      description: 请填写操作系统、Node.js、DSH、Crate 及相关插件版本。跨设备迁移请分别列出两端环境。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请用示例数据描述操作，不需要提供私人资料。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 期望结果和实际结果
+      description: 如发生导入错误，请说明原环境是否保持不变、是否出现回滚提示。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: 已脱敏的错误码或日志片段
+      description: 仅提供与问题直接有关的内容。
