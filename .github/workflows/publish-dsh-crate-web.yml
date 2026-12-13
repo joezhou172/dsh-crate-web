@@ -27,6 +27,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -36,6 +39,13 @@ jobs:
           python-version: '3.14'
       - name: 回归测试 npm 发布后的下载与校验
         run: node --test tests/verify_published_release.mjs
+      - name: 核对发布输入与对应 Git 标签中的插件、Core 和 Skill 版本
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          python scripts/manual-release.py inputs
+          python -B scripts/check_version.py --tag "v${RELEASE_VERSION}"
       - name: 校验输入并下载已验收的预发布制品
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,7 +54,6 @@ jobs:
           EXPECTED_SHA256: ${{ inputs.sha256 }}
         run: |
           python -m unittest discover -s tests -p test_manual_release.py
-          python scripts/manual-release.py inputs
           mkdir -p release
           gh release download "v${RELEASE_VERSION}" --pattern "dsh-crate-web-${RELEASE_VERSION}.tgz" --dir release
           python scripts/manual-release.py audit
@@ -68,6 +77,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24'

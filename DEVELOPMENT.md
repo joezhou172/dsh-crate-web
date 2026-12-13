@@ -1,4 +1,35 @@
-# DSH Crate 开发计划
+# DSH Crate 开发与版本核对
+
+当前功能及安装方式见 [README](README.md)，版本变化和限制见[版本状态](docs/CURRENT-STATUS.md)。开发从独立仓库 [joezhou172/dsh-crate-web](https://github.com/joezhou172/dsh-crate-web) 开始。核对 `git status --short --branch` 和 `git worktree list` 后再选分支。目录名可能保留创建时的版本号。
+
+## 本地检查
+
+在仓库根目录执行以下命令。第二条以一个已发布版本为例，查其他版本时替换标签名。
+
+```powershell
+python -B scripts/check_version.py
+python -B scripts/check_version.py --tag v0.1.2-preview.27
+```
+
+- 第一条读取工作区，核对 npm 包元数据、Core、排障 Skill、安装命令、版本说明、诊断文档和桌面组件清单。输出包含目录、分支、提交与修改状态。`dirty: true` 表示有未提交内容，版本检查通过也不能将这些内容归入当前提交。
+- 第二条直接读取本地标签所指提交的包、Core 和 Skill 文件，不会切换分支。缺标签时先查远端是否有该标签，不能拿当前工作区代替。两条命令均不联网，也不触发发布。
+- 定位已发布版本时，分别核对 [npm 渠道](https://registry.npmjs.org/-/package/dsh-crate-web/dist-tags)中的 `latest` 和 `preview`，以完整版本取包。对照 npm 的 `dist.integrity` 和 [GitHub Release](https://github.com/joezhou172/dsh-crate-web/releases) 制品的 SHA-256。源码一致性、发布制品一致性与运行验收分开记录。
+
+## 合并和发布
+
+面向 `main` 的 PR 和 `main` 上的新提交都会运行 [Crate CI](.github/workflows/ci.yml)。它在 Windows 上用 Python 3.14 和 Node.js 24 检查版本与提交内容，执行 Python 测试和可独立运行的 Node 测试。缺少精确宿主、pnpm 或运行时夹具而跳过的用例仍属未测。真实 DSH 兼容性需要单独验收。
+
+[手动发布](.github/workflows/publish-dsh-crate-web.yml) 只从 `main` 触发。验证任务先获取标签，将输入的完整版本与该标签所指提交中的包、Core、Skill 逐项比对。缺标签或版本不符会在下载制品前停止。随后仍须核验预先验收的 SHA-256、包内容和空环境安装结果。勾选发布才会进入 npm 发布步骤，渠道保持 `preview`。
+
+## 历史标签注意事项
+
+2026-12-13 核对发现，`v0.1.2-preview.14` 以及 `v0.1.2-preview.16` 至 `v0.1.2-preview.19` 这五个标签所指源码的 `package.json` 均声明 `0.1.2-preview.6`。其中 Preview.18 和 Preview.19 指向同一提交 `56eaec2`。对应 npm 制品内的包、Core 和 Skill 版本与各自发布号一致，下载文件的 SHA-256 与各自 GitHub Release 资产摘要一致。复现这些版本时按发布制品核对，保留标签原有指向。
+
+---
+
+## 历史开发计划（Preview.6）
+
+下文保留当时的计划、优先级与验证限制。处理新的任务时，先核对当前源码及最新验收证据。
 
 更新于 **2026 年 10 月 31 日**，基于已发布的 `dsh-crate-web@0.1.2-preview.6`。
 

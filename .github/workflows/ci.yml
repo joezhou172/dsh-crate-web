@@ -1,0 +1,58 @@
+name: Crate 持续集成
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crate-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Crate CI
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      npm_config_offline: 'true'
+      npm_config_update_notifier: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: 准备隔离的 DSH Home 和测试目录
+        shell: pwsh
+        run: |
+          $dshHome = Join-Path $env:RUNNER_TEMP 'crate-ci-home'
+          New-Item -ItemType Directory -Path $dshHome, 'work' -Force | Out-Null
+          "DSH_HOME=$dshHome" >> $env:GITHUB_ENV
+      - name: 核对插件版本、说明和桌面组件
+        run: python -B scripts/check_version.py
+      - name: 检查提交中包含的文件
+        run: python -B scripts/release_guard.py git --revision HEAD
+      - name: 运行 Python 单元测试
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+      - name: 运行独立的 Node 测试
+        run: >-
+          node --test
+          tests/agent_bridge_contract.mjs tests/api_response.mjs
+          tests/desktop_instances.mjs tests/desktop_maintenance.mjs
+          tests/desktop_profile_adapter.mjs tests/failure_summary_contract.mjs
+          tests/import_choices.mjs tests/open_profile_lifecycle.mjs
+          tests/opencode_go_compat.mjs tests/opencode_go_legacy_compat.mjs
+          tests/profile_names.mjs tests/request_feedback.mjs
+          tests/setup.mjs tests/verify_published_release.mjs

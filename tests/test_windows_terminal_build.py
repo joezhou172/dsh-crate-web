@@ -19,14 +19,44 @@ class BuildContract(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows x64 新隔离目录权限夹具')
     def test_owned_directory_is_exclusive_and_scoped(self):
         from windows_terminal_directory import prepare_directory, OWNER_ACCESS
+
+        def directory_acl(path):
+            # 通过系统 .NET 独立读取所有者和 ACL，避免依赖运行器的 PowerShell 模块路径。
+            command = """
+                $ErrorActionPreference = 'Stop'
+                $acl = [IO.Directory]::GetAccessControl($env:CRATE_TEST_DIR)
+                $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+                $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+                [Console]::WriteLine($owner.Equals($user))
+                [Console]::WriteLine([Convert]::ToBase64String($acl.GetSecurityDescriptorBinaryForm()))
+            """
+            owned, descriptor = subprocess.check_output(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+                env={**os.environ, 'CRATE_TEST_DIR': str(path)},
+                timeout=30,
+            ).splitlines()
+            self.assertIn(owned, (b'True', b'False'))
+            self.assertTrue(descriptor)
+            return owned == b'True', descriptor
+
         with tempfile.TemporaryDirectory() as tmp:
-            scope = Path(tmp)
-            result = prepare_directory(scope / 'new', scope)
-            self.assertEqual(result['ownerOnlyMask'], hex(OWNER_ACCESS))
-            self.assertFalse(result['otherPrincipalsGranted'])
-            with self.assertRaises(ValueError):
-                prepare_directory(scope / 'new', scope)
-            with self.assertRaises(ValueError):
+            scope = Path(tmp).resolve()
+            probe, target = scope / 'probe', scope / 'new'
+            probe.mkdir()
+            caller_owns, default_acl = directory_acl(probe)
+            if caller_owns:
+                result = prepare_directory(target, scope)
+                self.assertEqual(result['ownerOnlyMask'], hex(OWNER_ACCESS))
+                self.assertFalse(result['otherPrincipalsGranted'])
+                self.assertTrue(directory_acl(target)[0])
+            else:
+                # 某些 Windows 运行账户创建的目录归组所有，此时必须拒绝且不改 ACL。
+                with self.assertRaisesRegex(ValueError, '新目录所有者不是当前调用者'):
+                    prepare_directory(target, scope)
+                self.assertTrue(directory_acl(target) == (False, default_acl), '拒绝后应保留新目录的默认权限')
+            with self.assertRaisesRegex(ValueError, '尚不存在'):
+                prepare_directory(target, scope)
+            with self.assertRaisesRegex(ValueError, 'scope 内'):
                 prepare_directory(scope.parent / 'escaped', scope)
 
     def test_exact_patch_and_context_rejection(self):
