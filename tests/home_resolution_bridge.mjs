@@ -21,7 +21,7 @@ if (mode === 'tilde') process.env.DSH_HOME = '~/.dsh'
 process.chdir(profile)
 const handlers = new Map()
 const { apply } = await import(pathToFileURL(entry).href)
-apply({ effect: fn => fn(), connection: { requestRejection: () => undefined }, webServer: {
+apply({ on: () => () => {}, effect: fn => fn(), connection: { requestRejection: () => undefined }, webServer: {
   register: route => { handlers.set(route.path, route.handler); return () => {} },
 } })
 const server = http.createServer((req, res) => handlers.get(req.url)?.(req, res))

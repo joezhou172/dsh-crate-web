@@ -19,7 +19,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { readHistory, record } from './history.ts'
-import { copyPackage, desktopRuntimeRoot, desktopRuntimeVersion, materializeDesktopModules, rejectRequest, writeDesktopHostBundles } from './desktop.ts'
+import { copyPackage, desktopRuntimeRoot, hostRuntimeVersion, materializeDesktopModules, rejectRequest, writeDesktopHostBundles } from './desktop.ts'
+import { bundledPnpmPath, hostRuntime } from './host-runtime.ts'
 import { prepareVerifyArgs } from './verify.ts'
 
 const API_PATH = '/dsh-crate/api'
@@ -207,11 +208,11 @@ async function spawnCore(home: string, command: CoreCommand, args: string[], pre
     selectedNames.push(...Object.keys(evidence.bundles ?? {}))
   }
   const runtimeModules = await materializeDesktopModules(home, selectedNames)
-  const desktopRoot = desktopRuntimeRoot()
+  const desktopRoot = hostRuntime()?.root
   let pnpmCommand: string | undefined
   let patchAdapterCommand: string | undefined
   if (desktopRoot) {
-    const entry = resolve(desktopRoot, '..', '..', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
+    const entry = bundledPnpmPath(desktopRoot)
     await access(entry)
     pnpmCommand = JSON.stringify([process.execPath, '--expose-internals', entry])
     const helper = join(dirname(dirname(fileURLToPath(import.meta.url))), 'desktop-patch-helper.mjs')
@@ -298,7 +299,7 @@ function runtimeCoreArgs(): string[] {
   ]
   // Desktop exposes its exact installation manifest; CLI deployments may
   // supply a version explicitly. Node's version is never a DSH version.
-  const version = desktopRuntimeVersion() ?? process.env.DSH_VERSION
+  const version = hostRuntimeVersion() ?? process.env.DSH_VERSION
   if (version) args.push('--dsh-version', version)
   return args
 }
@@ -318,18 +319,24 @@ function replaceArgument(args: string[], flag: string, value: string): string[] 
 
 function currentRuntime(home: string): JsonObject {
   const args = process.argv.slice(2)
+  const host = hostRuntime()
+  const desktop = host?.kind === 'desktop'
+  // 桌面附带的 CLI 也接受 dsh web 和 --profile=web。
+  const cliProfile = host?.kind === 'cli'
+    ? args.find(arg => arg.startsWith('--profile='))?.slice('--profile='.length) ?? (args[0]?.startsWith('-') ? undefined : args[0])
+    : undefined
   const portValue = argumentValue(args, '--port') ?? process.env.DSH_PACK_PORT
   const port = portValue !== undefined && /^\d+$/.test(portValue) ? Number(portValue) : undefined
   return {
     ...desktopControlState(home),
-    currentProfile: argumentValue(args, '--profile') ?? process.env.DSH_PACK_ACTIVE_PROFILE ?? process.env.DSH_PROFILE ?? (desktopRuntimeRoot() ? 'desktop' : null),
+    currentProfile: argumentValue(args, '--profile') ?? cliProfile ?? process.env.DSH_PACK_ACTIVE_PROFILE ?? process.env.DSH_PROFILE ?? (desktop ? 'desktop' : null),
     pid: process.pid,
     dshHome: home,
     port: port ?? null,
     openedProfiles: openedProfiles(home),
-    openConfigured: !!desktopRuntimeRoot(),
-    restartConfigured: !desktopRuntimeRoot() && typeof process.argv[1] === 'string' && port !== undefined,
-    launcher: desktopRuntimeRoot() ? 'official-desktop' : 'cli',
+    openConfigured: !!host,
+    restartConfigured: !host && typeof process.argv[1] === 'string' && port !== undefined,
+    launcher: desktop ? 'official-desktop' : 'cli',
   }
 }
 
@@ -415,8 +422,8 @@ async function listInstalledBundles(profileModules: string, anchorModules: strin
       }
     }
   }
-  const desktop = desktopRuntimeRoot()
-  if (desktop) await scanRoot(join(desktop, 'node_modules'), 'installation-anchor')
+  const runtime = hostRuntime()?.root
+  if (runtime) await scanRoot(join(runtime, 'node_modules'), 'installation-anchor')
   await scanRoot(profileModules, 'profile')
   await scanRoot(anchorModules, 'installation-anchor')
   return [...bundles.values()].sort((left, right) => String(left.name).localeCompare(String(right.name)))
@@ -467,8 +474,9 @@ function insertedLoaderIds(patchText: string): string[] {
 async function installedBundlePatchIds(home: string, profileName: string, bundleName: string, patch: string | string[]): Promise<Set<string>> {
   const ids = new Set<string>()
   const segments = bundleName.split('/')
+  const runtime = hostRuntime()?.root
   const candidates = [
-    ...(desktopRuntimeRoot() ? [join(desktopRuntimeRoot()!, 'node_modules', ...segments)] : []),
+    ...(runtime ? [join(runtime, 'node_modules', ...segments)] : []),
     join(home, 'profiles', profileName, 'node_modules', ...segments),
     join(home, 'profiles', 'node_modules', ...segments),
   ]
@@ -610,14 +618,15 @@ async function createProfile(home: string, body: JsonObject, workspace: { root: 
     // Expected: the Profile does not exist yet.
   }
 
-  if (!desktopRuntimeRoot() && !process.env.DSH_PACK_PNPM_COMMAND) {
+  const runtime = hostRuntime()?.root
+  if (!runtime && !process.env.DSH_PACK_PNPM_COMMAND) {
     const error = operationDiagnostic('PACKAGE_MANAGER_REQUIRED', 'planning', profileName,
       'A trusted pnpm command is required to create a managed Profile.',
       'The requested Profile was not created.', 'Use the official Desktop runtime or configure DSH_PACK_PNPM_COMMAND explicitly.')
     return { status: 'failed', command: 'create-profile', exitCode: 2, error }
   }
 
-  const officialModules = desktopRuntimeRoot() ? join(desktopRuntimeRoot()!, 'node_modules') : join(profilesRoot, 'node_modules')
+  const officialModules = join(runtime ?? profilesRoot, 'node_modules')
   const officialBase = await readInstalledVersion(join(officialModules, '@deepseek-ai', 'dsh-base'))
   const officialWeb = await readInstalledVersion(join(officialModules, '@deepseek-ai', 'dsh-web-app'))
   if (officialBase === undefined || officialWeb === undefined) {
@@ -1045,10 +1054,11 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
         history: item,
       }
     }
-    const desktop = desktopRuntimeRoot()
-    if (desktop) {
+    // 随附 CLI 也可独立打开环境，保留当前页面的连接和认证。
+    const host = hostRuntime()
+    if (host) {
       try {
-        const result = await openProfile(home, profileName, desktop, join(dirname(fileURLToPath(import.meta.url)), '..', 'open-profile-runner.mjs'), workspace.work)
+        const result = await openProfile(home, profileName, host.root, join(dirname(fileURLToPath(import.meta.url)), '..', 'open-profile-runner.mjs'), workspace.work)
         return { status: 'ok', command: action, result }
       } catch (error) {
         return { status: 'failed', command: action, error: operationDiagnostic('ENVIRONMENT_OPEN_FAILED', 'boot', profileName, failMessage(error), 'The original desktop and other environments were not replaced or restarted.', 'Review the target environment configuration and retry opening it.') }

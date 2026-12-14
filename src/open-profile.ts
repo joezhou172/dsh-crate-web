@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { open, readFile, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { bundledPnpmPath, hostRuntime } from './host-runtime.ts'
 
 type Opened = { child: ChildProcess; ready: Promise<{ status: string; profileName: string; url: string; pid: number }>; closing?: Promise<void> }
 const opened = new Map<string, Opened>()
@@ -34,7 +35,8 @@ async function openProfileOnce(home: string, name: string, runtime: string, runn
   if ((await lstat(profilePath)).isSymbolicLink()) throw Error('Cannot open a linked environment directory')
   const log = join(work, `open-${randomUUID()}.log`)
   const output = await open(log, 'wx')
-  const spec = { runtime, profilePath, name, pnpm: process.env.DSH_CRATE_DESKTOP_PNPM ?? process.argv[5] }
+  const pnpm = hostRuntime()?.kind === 'cli' ? bundledPnpmPath(runtime) : process.env.DSH_CRATE_DESKTOP_PNPM ?? process.argv[5]
+  const spec = { runtime, profilePath, name, pnpm }
   const child = spawn(process.execPath, [runner, Buffer.from(JSON.stringify(spec)).toString('base64url')], {
     cwd: profilePath, windowsHide: true,
     env: { ...process.env, DSH_CRATE_DESKTOP_ADAPTER: '0', DSH_HOME: home, DSH_PROFILE: name, DSH_PACK_ACTIVE_PROFILE: name, DSH_CRATE_DESKTOP_RUNTIME: runtime, ...(spec.pnpm ? { DSH_CRATE_DESKTOP_PNPM: spec.pnpm } : {}) },

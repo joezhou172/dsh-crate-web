@@ -24,7 +24,8 @@ class SetupWorker(unittest.TestCase):
         (self.target / 'DeepSeek Harness.exe').write_bytes(b'not executed')
         self.job = self.base / 'job'
         self.job.mkdir()
-        for file in ['desktop-profile-adapter.mjs', 'desktop-instances.mjs', 'desktop-maintenance.mjs', 'scripts/desktop-profile-patch.py', 'scripts/desktop-patch-launcher.py']:
+        manifest = json.loads((ROOT / 'packaging/desktop-bootstrap/manifest.json').read_bytes())
+        for file in manifest['files']:
             dest = self.job / file
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / file, dest)
