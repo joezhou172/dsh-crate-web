@@ -1,4 +1,6 @@
 """正式包身份、版本兼容和零桌面控制器契约。"""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,19 @@ from dsh_pack._version import __version__
 
 
 class PublicIdentityTests(unittest.TestCase):
+    def test_desktop_component_matches_checkout_bytes(self):
+        source = ROOT / "packaging/desktop-bootstrap"
+        manifest = json.loads((source / "manifest.json").read_bytes())
+        payload = (source / "component.json").read_bytes()
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), manifest["sha256"])
+        component = json.loads(payload)
+        self.assertEqual(component["id"], manifest["id"])
+        self.assertCountEqual(component["files"], manifest["files"])
+        for name in manifest["files"]:
+            with self.subTest(name=name):
+                expected = base64.b64decode(component["files"][name], validate=True)
+                self.assertEqual((ROOT / name).read_bytes(), expected, name)
+
     def test_actual_compatibility_metadata_supports_this_core(self):
         pkg = json.loads((ROOT / "package.json").read_text())
         compat = json.loads((ROOT / "skills/dsh-crate-troubleshooting/compatibility.json").read_text())

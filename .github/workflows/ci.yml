@@ -54,10 +54,19 @@ jobs:
         run: python -B scripts/release_guard.py git --revision HEAD
       - name: 运行 Python 单元测试
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
+      - name: 检查桌面组件准备和还原
+        run: python -B -m unittest discover -s tests -p "desktop_setup_worker.py" -v
+      - name: 核对随包入口解析的 DSH 主目录
+        shell: pwsh
+        run: |
+          foreach ($mode in 'default', 'blank', 'explicit', 'tilde') {
+            node tests/home_resolution_bridge.mjs . lib/index.js $mode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: 运行独立的 Node 测试
         run: >-
           node --test
-          tests/agent_bridge_contract.mjs tests/api_response.mjs
+          tests/agent_bridge_contract.mjs tests/api_response.mjs tests/bundled_cli.mjs
           tests/desktop_instances.mjs tests/desktop_maintenance.mjs
           tests/desktop_profile_adapter.mjs tests/failure_summary_contract.mjs
           tests/import_choices.mjs tests/open_profile_lifecycle.mjs

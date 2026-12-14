@@ -1,4 +1,12 @@
 * text=auto
+# 桌面组件内嵌以下文件的原始字节，Windows 检出也必须保持 LF。
+/desktop-profile-adapter.mjs text eol=lf
+/desktop-instances.mjs text eol=lf
+/desktop-maintenance.mjs text eol=lf
+/scripts/desktop-profile-patch.py text eol=lf
+/scripts/desktop-patch-launcher.py text eol=lf
+/scripts/desktop-setup-worker.py text eol=lf
+/packaging/desktop-bootstrap/builds.json text eol=lf
 packaging/windows-terminal/*.patch text eol=lf
 *.png binary
 *.jpg binary

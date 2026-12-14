@@ -2,17 +2,16 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
+import { hostRuntime } from './host-runtime.ts'
 
 export function desktopRuntimeRoot(argv = process.argv): string | undefined {
-  const entry = (argv[1] ?? '').replaceAll('\\', '/')
-  if (entry.endsWith('/open-profile-runner.mjs') && process.env.DSH_CRATE_DESKTOP_RUNTIME) return resolve(process.env.DSH_CRATE_DESKTOP_RUNTIME)
-  return entry.includes('/@deepseek-ai/dsh-desktop-host/') && argv[2]
-    ? resolve(argv[2]) : undefined
+  const host = hostRuntime(argv)
+  return host?.kind === 'desktop' ? host.root : undefined
 }
 
-export function desktopRuntimeVersion(): string | undefined {
-  const root = desktopRuntimeRoot()
+export function hostRuntimeVersion(): string | undefined {
+  const root = hostRuntime()?.root
   if (!root) return undefined
   try {
     const pkg = JSON.parse(readFileSync(join(root, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), 'utf8'))
@@ -45,7 +44,7 @@ export async function copyPackage(source: string, target: string): Promise<void>
 }
 
 /** Public evidence for dependencies already supplied by this exact host. */
-export async function writeDesktopHostBundles(home: string, runtime = desktopRuntimeRoot()): Promise<string | undefined> {
+export async function writeDesktopHostBundles(home: string, runtime = hostRuntime()?.root): Promise<string | undefined> {
   if (!runtime) return undefined
   const modules = join(runtime, 'node_modules')
   const bundles: Record<string, unknown> = {}
@@ -100,7 +99,7 @@ export async function materializeDesktopModules(home: string, selectedNames: str
 }
 
 async function materializeDesktopModulesOnce(home: string, selectedNames: string[]): Promise<string | undefined> {
-  const runtime = desktopRuntimeRoot()
+  const runtime = hostRuntime()?.root
   if (!runtime) return undefined
   const modules = join(runtime, 'node_modules')
   const version = await readFile(join(modules, '@deepseek-ai', 'dsh', 'package.json'), 'utf8')
