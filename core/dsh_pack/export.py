@@ -91,6 +91,7 @@ class ExportOptions:
     # 仅增量基线传入宿主官方目录已证明退役的 Bundle；保留依赖和制品。
     retired_bundles: tuple[str, ...] = ()
     model_providers: tuple[str, ...] = ()
+    keep_workspace_paths: bool = False
 
 
 @dataclass(frozen=True)
@@ -496,6 +497,36 @@ def _profile_files(profile_dir: Path, destination: Path, model_patch=None) -> di
     return result
 
 
+def _omit_workspace_paths(files: dict[str, bytes]) -> int:
+    """只处理导出副本中的宿主工作区设置，不改源环境或用户选择的会话。"""
+    removed = 0
+    for name, content in files.items():
+        if name.casefold() not in {"cordis.yml", "cordis.patch.yml", "cordis.yaml", "cordis.patch.yaml"}:
+            continue
+        # YAML 双引号键可包含转义和续行，不能只检索字面字段名。
+        if (b"documentsDirectory" not in content and
+                not re.search(rb"\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[\r\n])", content)):
+            continue
+        command = os.environ.get("DSH_PACK_CONFIG_MERGE_COMMAND")
+        if not command or len(content) > 4 * 1024 * 1024:
+            raise ExportError("无法安全检查工作区目录。请使用带静态 YAML 解析器的 Desktop，或自行移除绝对路径后重试。")
+        try:
+            request = {"operation": "omit-workspace-paths", "text": content.decode("utf-8-sig")}
+            result = subprocess.run(json.loads(command), input=json.dumps(request).encode(), capture_output=True,
+                                    timeout=30, env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"), check=True)
+            reply = json.loads(result.stdout)
+            if (not isinstance(reply, dict) or type(reply.get("removed")) is not int
+                    or reply["removed"] < 0 or not isinstance(reply.get("text"), str)):
+                raise ValueError("invalid workspace projection")
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            raise ExportError("无法安全处理工作区目录。请检查环境中的静态 YAML 配置后重试。") from error
+        if reply["removed"]:
+            encoding = "utf-8-sig" if content.startswith(b"\xef\xbb\xbf") else "utf-8"
+            files[name] = reply["text"].encode(encoding)
+            removed += reply["removed"]
+    return removed
+
+
 def _with_bundle_composition(profile_files: dict[str, bytes], bundles: Sequence[str]) -> None:
     try:
         manifest = json.loads(profile_files["package.json"].decode("utf-8"))
@@ -883,6 +914,9 @@ def export_profile(
     from .model_api import project
     model_patch, model_api, _ = project(profile_dir, options.model_providers)
     profile_files = _profile_files(profile_dir, destination_path, model_patch)
+    if type(options.keep_workspace_paths) is not bool:
+        raise ExportError("Invalid workspace path selection")
+    removed = 0 if options.keep_workspace_paths else _omit_workspace_paths(profile_files)
     if options.include_installation_bundles or retired:
         _with_bundle_composition(profile_files, bundles)
     effective = None
@@ -942,6 +976,7 @@ def export_profile(
     from .portability import collect
     user_data, portable_items = collect(profile_dir, options.data_selection, set(plugin_names))
     plan = build_plan(profile_dir, options=options, portable_items=portable_items, effective=effective)
+    plan["workspacePathsRemoved"] = removed
     if model_api["providers"]:
         manifest["modelApi"] = plan["modelApi"] = model_api
         secrets = list(dict.fromkeys([*required_secrets, *(entry["apiKeyEnv"] for entry in model_api["providers"].values() if "apiKeyEnv" in entry)]))
@@ -953,8 +988,15 @@ def export_profile(
         for p in plugins if p["artifact"]["mode"] == REFERENCE_ONLY
     ]
     multiple_patches = any(isinstance(plugin["bundle"]["patch"], list) for plugin in plugins)
+    # 本地预览需要列出可选文件。传给接收方的两个清单都不能携带未选文件的名称和大小。
+    inventory = plan["dataInventory"]
+    local_only = {item["path"] for item in inventory if "path" in item and item["path"] not in user_data}
+    completeness = dict(plan["completeness"])
+    for key in ("excluded", "unsupported"):
+        completeness[key] = [name for name in completeness[key] if name not in local_only]
     manifest.update({"schemaVersion": 3 if multiple_patches else 2, "exportMode": options.export_mode,
-                     "dataInventory": plan["dataInventory"], "completeness": plan["completeness"]})
+                     "dataInventory": [item for item in inventory if item.get("path") not in local_only],
+                     "completeness": completeness})
     data = PackData(
         user_data=user_data,
         manifest=manifest,
@@ -990,6 +1032,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--os-version", default="unknown")
     parser.add_argument("--os-arch", default="unknown")
     parser.add_argument("--embed", action="append", default=[], metavar="PLUGIN")
+    parser.add_argument("--keep-workspace-paths", action="store_true", help="保留工作区绝对路径，分享时可能暴露本机目录")
     parser.add_argument("--reference-only", action="append", default=[], metavar="PLUGIN")
     parser.add_argument("--include-installed-bundles", action="store_true")
     parser.add_argument("--required-secret", action="append", default=[], metavar="NAME")
@@ -1009,6 +1052,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output,
             options=ExportOptions(
                 environment=_load_environment(args),
+                keep_workspace_paths=args.keep_workspace_paths,
                 required_secrets=tuple(args.required_secret),
                 plugin_options=plugin_options,
                 include_installation_bundles=args.include_installed_bundles,

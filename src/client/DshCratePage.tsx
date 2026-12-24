@@ -1,8 +1,9 @@
-import { SwitchConfirmation } from './SwitchConfirmation.tsx'
-import { crateRequest, requestFailure, requireProfilesResponse, followUpFailure, errorReport } from './request-feedback.mjs'
+import { confirmationKey, SwitchConfirmation } from './SwitchConfirmation.tsx'
+import { crateRequest, requestFailure, createProfileReader, followUpFailure, errorReport } from './request-feedback.mjs'
 import { DesktopInstances } from './DesktopInstances.tsx'
 import { SetupStatus } from './SetupStatus.tsx'
 import { isSafeProfileName } from '../profile-name.ts'
+import { MAX_UPLOAD_BYTES, packRequestFits } from '../pack-request.ts'
 import { PluginFilters, emptyPluginFilter, hasPluginFilter, matchesPluginFilter } from './PluginFilters.tsx'
 import { failureSummaries } from './failure-summary.ts'
 import { IncrementalImport } from './IncrementalImport.tsx'
@@ -60,15 +61,19 @@ export const STYLE = `
 .dsh-crate-section pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .dsh-crate-secondary{border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:8px 12px;background:transparent;color:inherit;font:inherit;cursor:pointer;align-self:flex-start}
 .dsh-crate-secondary:disabled{opacity:.5;cursor:default}
-.dsh-crate-section button:focus-visible,.dsh-crate-section summary:focus-visible,.dsh-crate-report-dialog :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:3px}
-.dsh-crate-report-dialog{box-sizing:border-box;width:min(840px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);overflow:auto}
+.dsh-crate-section :is(button,summary,.dsh-crate-modal,[data-field=importSuccess],[data-field=environmentName]):focus-visible,.dsh-crate-report-dialog :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,currentColor);outline-offset:3px}
+.dsh-crate-modal{box-sizing:border-box;max-height:100%;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}.dsh-crate-modal-actions{flex-wrap:wrap}
+.dsh-crate-modal :is(button,input){scroll-margin-block:8px}
+.dsh-crate-section [data-field=importSuccess]{scroll-margin-block:8px}
+.dsh-crate-report-dialog{box-sizing:border-box;width:min(840px,calc(100vw - 32px));max-height:calc(min(100%,100dvh) - 32px);padding:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);overflow:auto}
 .dsh-crate-report-dialog::backdrop{background:rgba(0,0,0,.55)}
 .dsh-crate-report-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .dsh-crate-report-dialog h3{margin:0;font-size:18px}
-.dsh-crate-report-dialog pre{box-sizing:border-box;max-height:50dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;font-size:12px;line-height:1.6}
+.dsh-crate-report-dialog pre{box-sizing:border-box;max-height:50dvh;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;font-size:12px;line-height:1.6}
 .dsh-crate-dialog-actions,.dsh-crate-status-list{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .dsh-crate-status-list span{padding:3px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:5px}
 .dsh-crate-report-dialog p{overflow-wrap:anywhere}
+.dsh-crate-report-dialog textarea{box-sizing:border-box;width:100%;max-height:32dvh;overflow:auto;overscroll-behavior:contain;resize:vertical;padding:8px;background:transparent;color:inherit;border:1px solid var(--dsw-alias-border-l2);border-radius:6px}
 
 @media(max-width:600px){
   [data-dsh-module=settings]:has(.dsh-crate-section){flex-direction:column;width:calc(100vw - 24px);max-width:calc(100vw - 24px)}
@@ -272,7 +277,7 @@ function ImportSuccess({ value, t }: { value: Json | undefined; t: (key: DshCrat
     : code === 'PLUGIN_DEPENDENCY_UNAVAILABLE' || code === 'PLUGIN_DEPENDENCY_INSTALL_FAILED' ? 'skipDependency'
     : typeof code === 'string' && (code.startsWith('BUNDLE_') || code.startsWith('PACKAGE_MANIFEST_') || code === 'PLUGIN_VERSION_MISMATCH') ? 'skipInvalid'
     : 'skipInstall')
-  return <div className={skipped.length ? css.preview : css.success} data-field="importSuccess" role="status">
+  return <div className={skipped.length ? css.preview : css.success} data-field="importSuccess" role="status" tabIndex={-1}>
     <strong>{t(skipped.length ? 'importPartial' : 'importSuccess')}</strong>
     <div data-field="preparedProfile"><strong>{t('preparedProfile')}</strong> · {profileName}</div>
     {overwritten ? <div data-field="overwriteConfirmed">{t('overwritePreview')}</div> : null}
@@ -295,6 +300,56 @@ function VerifyReport({ value, t }: { value: Json | undefined; t: (key: DshCrate
     <span>{t('stepCount')}: {steps.length}</span>
     <div className="dsh-crate-status-list">{Object.entries(counts).map(([status, count]) => <span key={status}>{statusLabel(status, t)} {count}</span>)}</div>
     <DetailsButton value={value} t={t} />
+  </div>
+}
+
+function DownloadLink({ name, t, onStart }: { name: string; t: (key: DshCrateLocaleKey) => string; onStart: () => void }) {
+  const href = '/dsh-crate/download?name=' + encodeURIComponent(name)
+  const container = useRef<HTMLDivElement>(null)
+  const pending = useRef<AbortController | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const box = container.current
+    if (failed && box?.contains(document.activeElement)) box.scrollIntoView({ block: 'nearest' })
+  }, [failed])
+  useEffect(() => () => {
+    pending.current?.abort()
+    pending.current = null
+  }, [])
+  const download = async () => {
+    if (pending.current) return
+    const controller = new AbortController()
+    pending.current = controller
+    onStart()
+    setChecking(true)
+    setFailed(false)
+    const timer = window.setTimeout(() => controller.abort(), 15000)
+    try {
+      // 先检查文件占用，失败时保留当前预览。大归档仍由浏览器直接下载。
+      const response = await fetch(href, { method: 'HEAD', cache: 'no-store', redirect: 'error', signal: controller.signal })
+      if (!response.ok || !response.headers.get('content-disposition')?.startsWith('attachment')) throw Error()
+      if (pending.current !== controller || controller.signal.aborted) return
+      const link = document.createElement('a')
+      link.href = href
+      link.download = name
+      link.click()
+    } catch {
+      if (pending.current === controller) setFailed(true)
+    } finally {
+      window.clearTimeout(timer)
+      if (pending.current === controller) {
+        pending.current = null
+        setChecking(false)
+      }
+    }
+  }
+  return <div data-field="download" ref={container}>
+    <a href={href} download={name} aria-busy={checking} aria-disabled={checking} aria-describedby={failed ? 'crate-download-error' : undefined} onClick={event => {
+      event.preventDefault()
+      void download()
+    }}>{t(checking ? 'checkingDownload' : 'download')}</a>
+    {failed ? <p className={css.error} role="alert" id="crate-download-error">{t('downloadUnavailable')}</p> : null}
   </div>
 }
 
@@ -331,12 +386,14 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     else returnFocus.current?.focus({ preventScroll: true })
   }, [subpage])
   const [profiles, setProfiles] = useState<Profile[]>([])
+  const [readProfiles] = useState(() => createProfileReader(request))
   const [profile, setProfile] = useState('')
   const [choices, setChoices] = useState<ExportChoice[]>([])
   const [catalog, setCatalog] = useState<CatalogPlugin[]>([])
   const [catalogReady, setCatalogReady] = useState(false)
   const [modelCatalog, setModelCatalog] = useState<string[]>([])
   const [modelProviders, setModelProviders] = useState<string[]>([])
+  const [keepWorkspacePaths, setKeepWorkspacePaths] = useState(false)
   const [compression, setCompression] = useState('fast')
   const [confirmReference, setConfirmReference] = useState(false)
   const [preset, setPreset] = useState('custom')
@@ -348,8 +405,18 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
   const [reviewedSelection, setReviewedSelection] = useState('')
   const [downloadSelection, setDownloadSelection] = useState('')
   const [file, setFile] = useState<File>()
+  const [packError, setPackError] = useState<'packTooLarge' | 'uploadTooLarge' | 'emptyPack'>()
+  const [streamUpload, setStreamUpload] = useState(false)
+  const fileFields = async (packFile: File) => streamUpload ? { packFile } : { packBase64: await toBase64(packFile) }
   const [report, setReport] = useState<Json>()
   const [history, setHistory] = useState<HistoryItem[]>([])
+  const [historyLoad, setHistoryLoad] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [historyNotSaved, setHistoryNotSaved] = useState(false)
+  const requestWithHistory = async (action: string, body: Json) => {
+    const value = await request(action, body)
+    if (isObject(value.history)) setHistoryNotSaved(value.history.code === 'HISTORY_WRITE_FAILED')
+    return value
+  }
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const [error, setError] = useState('')
@@ -375,6 +442,42 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
   const [newProfileDialogOpen, setNewProfileDialogOpen] = useState(false)
   const [newProfileDraft, setNewProfileDraft] = useState('')
   const [newProfileDialogError, setNewProfileDialogError] = useState('')
+  const importButton = useRef<HTMLButtonElement>(null)
+  const importFocus = useRef<'button' | 'result' | null>(null)
+  const deletedRow = useRef<number | null>(null)
+  useEffect(() => {
+    if (busy || deletedRow.current === null) return
+    const index = deletedRow.current
+    deletedRow.current = null
+    // 删除按钮已随原行消失。用户在等待期间移走了焦点时，保留新位置。
+    if (!managerOpen || subpage || document.activeElement !== document.body) return
+    const names = pageRoot.current?.querySelectorAll<HTMLElement>('[data-field="environmentName"]')
+    const next = names?.[Math.min(index, names.length - 1)]
+      ?? pageRoot.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    next?.focus({ preventScroll: true })
+    next?.scrollIntoView({ block: 'nearest' })
+  }, [busy, managerOpen, profiles, subpage])
+  const cancelNewProfile = () => {
+    importFocus.current = 'button'
+    setNewProfileDialogOpen(false)
+  }
+  const cancelSwitch = () => {
+    if (switchPrompt?.imported) {
+      importFocus.current = 'result'
+      setToast(undefined)
+    }
+    setSwitchPrompt(undefined)
+  }
+  // 成功后导入按钮已禁用。等确认框卸载，再让读屏和键盘从导入结果继续。
+  useEffect(() => {
+    if (newProfileDialogOpen || switchPrompt || !importFocus.current) return
+    const result = importFocus.current === 'result'
+    importFocus.current = null
+    const control = result ? pageRoot.current?.querySelector<HTMLElement>('[data-field="importSuccess"]') : importButton.current
+    const target = control ?? pageRoot.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: result ? 'start' : 'nearest' })
+  }, [newProfileDialogOpen, switchPrompt])
   useEffect(() => { if (error) openDetails(errorReport(error)) }, [error])
 
   const selectedProfile = useMemo(() => profiles.find(item => item.name === profile), [profiles, profile])
@@ -386,17 +489,18 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
   const invalidSecretNames = requiredSecrets.some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
   const exportBody = {
     requestVersion: 2, profileName: profile, preset, dataSelection, requiredSecrets,
-    compression, plugins: choices, modelProviders,
+    compression, plugins: choices, modelProviders, keepWorkspacePaths,
   }
   const exportSignature = JSON.stringify(exportBody)
   const previewExport = async () => {
     if (busyRef.current) return
     busyRef.current = true
-    setBusy(true); setError('')
+    setBusy(true); setError(''); setDownloadSelection('')
     try {
       const value = await request('export-plan', exportBody)
       if (value.status === 'failed') { openDetails(value); setReviewedSelection(''); return }
       if (typeof resultOf(value).planId !== 'string') throw new Error(t('catalogUnavailable'))
+      if (!Number.isInteger(resultOf(value).workspacePathsRemoved)) throw new Error(t('workspaceCheckUnavailable'))
       setExportPlan(resultOf(value))
       setReviewedSelection(exportSignature)
     } catch (caught) {
@@ -406,6 +510,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
   }
   useEffect(() => {
     setDataSelection([]); setDataOwners({}); setDataKinds({}); setSecretNames('')
+    setKeepWorkspacePaths(false); setDownloadSelection('')
     setExportPlan(undefined); setReviewedSelection('')
   }, [profile])
   useEffect(() => {
@@ -437,7 +542,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     if (!file || !maintenanceTarget || !window.confirm(`${t('maintenanceConfirm')}\n\n${existingImportTarget} · ${t(importMode === 'overwrite' ? 'overwriteProfile' : importMode === 'add' ? 'incrementalAdd' : 'incrementalUpdate')}`)) return
     setBusy(true)
     try {
-      const value = await request('import', { replacementId, targetProfile: existingImportTarget, packBase64: await toBase64(file), compatibilityPolicy, confirmMaintenance: true,
+      const value = await requestWithHistory('import', { replacementId, targetProfile: existingImportTarget, ...await fileFields(file), compatibilityPolicy, confirmMaintenance: true,
         ...(importMode === 'overwrite' ? { overwrite: true, confirmOverwrite: true } : { incremental: importMode }) })
       setReport(value)
       if (value.status === 'failed') openDetails(value)
@@ -471,13 +576,15 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     }
   }
   const loadProfiles = async () => {
-    const value = requireProfilesResponse(await request('profiles'))
+    const value = await readProfiles()
+    if (!value) return
     const rows = objects(value.profiles).map(item => ({
       name: String(item.name ?? ''),
       installedBundles: objects(item.installedBundles),
     }))
     const runtimeValue = isObject(value.runtime) ? value.runtime : undefined
     setProfiles(rows)
+    setStreamUpload(value.streamUploadVersion === 1)
     setProfile(current => (rows.some(item => item.name === current) ? current : rows[0]?.name || ''))
     if (runtimeValue) {
       setRuntime(runtimeValue)
@@ -528,18 +635,27 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
   }, [])
   useEffect(() => {
     if (tab !== 'history') return
+    let active = true
+    setHistoryLoad('loading')
     void request('history').then(value => {
+      if (!active) return
+      if (value.status !== 'ok' || !Array.isArray(value.history)) { setHistoryLoad('failed'); return }
       setHistory(objects(value.history) as HistoryItem[])
-    }).catch(caught => setError(caught instanceof Error ? caught.message : String(caught)))
+      setHistoryLoad('ready')
+    }).catch(() => { if (active) setHistoryLoad('failed') })
+    return () => { active = false }
   }, [tab])
 
   const run = async (action: string, body: Json) => {
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true); setError('')
-    if (action === 'export') setDownloadSelection('')
+    if (action === 'export') {
+      // 提交后预览令牌即被占用。再次导出须重新预览，下载可单独重试。
+      setReviewedSelection(''); setDownloadSelection('')
+    }
     try {
-      const value = await request(action, { ...body, ...(action === 'inspect' || action === 'import' ? { compatibilityPolicy } : {}) })
+      const value = await requestWithHistory(action, { ...body, ...(action === 'inspect' || action === 'import' ? { compatibilityPolicy } : {}) })
       setReport(value)
       const result = resultOf(value)
       const profileLabel = String(body.profileName ?? '')
@@ -566,7 +682,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     if (profiles.some(item => item.name === target)) { showToast(t('profileNameExists')); return }
     setBusy(true); setError('')
     try {
-      const value = await request('create-profile', { profileName: target })
+      const value = await requestWithHistory('create-profile', { profileName: target })
       if (value.status === 'failed') {
         openDetails(value); showToast(t('error'))
       } else {
@@ -585,12 +701,13 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     if (!window.confirm(`${t('deleteProfileWarning')}\n\n${target}`)) return
     setBusy(true); setError('')
     try {
-      const value = await request('delete-profile', { profileName: target, confirmDelete: true })
+      const value = await requestWithHistory('delete-profile', { profileName: target, confirmDelete: true })
       setDeleteReport(value)
       if (value.status === 'failed') {
         openDetails(value); showToast(t('error'))
       } else {
         await loadProfiles()
+        deletedRow.current = profiles.findIndex(item => item.name === target)
         showToast(`${t('deleteSuccess')} ${target}`)
       }
     } catch (caught) {
@@ -624,7 +741,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     busyRef.current = true
     setBusy(true); setError(''); setSwitchReport(undefined)
     try {
-      const scheduled = await request('switch-profile', { profileName: target, confirmSwitch: true })
+      const scheduled = await requestWithHistory('switch-profile', { profileName: target, confirmSwitch: true })
       if (resultOf(scheduled).status === 'opened') {
         const result = resultOf(scheduled)
         const url = new URL(String(result.url))
@@ -692,15 +809,16 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
       const packProfile = isObject(pack.profile) ? pack.profile : {}
       setNewProfileDraft(importTarget.trim() || String(packProfile.name ?? ''))
       setNewProfileDialogError('')
+      setToast(undefined)
       setNewProfileDialogOpen(true)
       return
     }
     const target = existingImportTarget
     if (!target) { setError(t('noProfiles')); return }
-    if (!window.confirm(`${t('overwriteWarning')}\n\n${target}`)) { setError(t('overwriteCanceled')); return }
+    if (!window.confirm(`${t('overwriteWarning')}\n\n${target}`)) { showToast(t('overwriteCanceled')); return }
     setBusy(true); setError('')
     try {
-      const value = await request('import', { replacementId, packBase64: await toBase64(file), targetProfile: target, overwrite: true, confirmOverwrite: true, compatibilityPolicy })
+      const value = await requestWithHistory('import', { replacementId, ...await fileFields(file), targetProfile: target, overwrite: true, confirmOverwrite: true, compatibilityPolicy })
       setReport(value)
       if (value.status === 'failed' || !(isObject(value.result) && value.result.status === 'prepared')) {
         openDetails(value); showToast(t('error'))
@@ -727,7 +845,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     setNewProfileDialogError('')
     setBusy(true); setError('')
     try {
-      const value = await request('import', { replacementId, packBase64: await toBase64(file), targetProfile: target, overwrite: false, confirmOverwrite: false, compatibilityPolicy })
+      const value = await requestWithHistory('import', { replacementId, ...await fileFields(file), targetProfile: target, overwrite: false, confirmOverwrite: false, compatibilityPolicy })
       setReport(value)
       if (value.status === 'failed' || !(isObject(value.result) && value.result.status === 'prepared')) {
         openDetails(value); showToast(t('error'))
@@ -745,28 +863,40 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     } finally { busyRef.current = false; setBusy(false) }
   }
   const inspectFile = async (nextFile: File | undefined) => {
-    setFile(nextFile); setReport(undefined); setError('')
-    if (nextFile === undefined) return
-    await run('inspect', { packBase64: await toBase64(nextFile), replacementId: nextFile === file ? replacementId : undefined,
-      choiceMode: importMode, ...(importMode === 'new' ? {} : { targetProfile: importTarget }) })
+    const fields = { replacementId: nextFile === file ? replacementId : undefined,
+      choiceMode: importMode, ...(importMode === 'new' ? {} : { targetProfile: importTarget }) }
+    let issue: typeof packError
+    if (nextFile) {
+      if (!nextFile.size) issue = 'emptyPack'
+      else if (streamUpload && nextFile.size > MAX_UPLOAD_BYTES) issue = 'uploadTooLarge'
+      else if (!streamUpload && !packRequestFits(nextFile.size, { ...fields, compatibilityPolicy, action: 'inspect' })) issue = 'packTooLarge'
+    }
+    setPackError(issue)
+    setFile(issue ? undefined : nextFile); setReport(undefined); setError(''); setToast(undefined)
+    if (!nextFile || issue) return
+    await run('inspect', { ...fields, ...await fileFields(nextFile) })
   }
   const prepareVersions = async (choices: Json[]) => {
     if (!file || busyRef.current) return
     busyRef.current = true; setBusy(true)
     try {
-      const packBase64 = await toBase64(file)
+      const upload = await fileFields(file)
       const scope = { choiceMode: importMode, compatibilityPolicy, ...(importMode === 'new' ? {} : { targetProfile: importTarget }) }
-      const prepared = await request('prepare-import-versions', { packBase64, ...scope, choices, profileName: currentRuntimeProfile || profile })
+      const prepared = await request('prepare-import-versions', { ...upload, ...scope, choices, profileName: currentRuntimeProfile || profile })
       if (prepared.status === 'failed' || typeof prepared.replacementId !== 'string') { openDetails(prepared); return }
       setReplacement({ ...resultOf(prepared), id: prepared.replacementId }); setReport(undefined)
-      const checked = await request('inspect', { packBase64, ...scope, replacementId: prepared.replacementId })
+      const checked = await request('inspect', { ...upload, ...scope, replacementId: prepared.replacementId })
       setReport(checked)
       if (checked.status === 'failed') openDetails(checked)
     } catch (error) { setReport(undefined); openDetails({ status: 'failed', error: { message: String(error) } }) }
     finally { busyRef.current = false; setBusy(false) }
   }
-  const input = <label className={css.label}>{t('choosePack')}<input className={css.file} type="file" accept=".dshcrate,application/zip" onChange={event => { void inspectFile(event.target.files?.[0]) }} /></label>
-  const profileSelect = <label className={css.label}>{t('profile')}<select aria-label={t('profile')} className={css.select} value={profile} onChange={event => {
+  const input = <label className={css.label}>{t('choosePack')}
+    <input className={css.file} type="file" accept=".dshcrate,application/zip" disabled={busy} aria-invalid={!!packError}
+      aria-describedby={packError ? 'crate-pack-size-error' : undefined} onChange={event => { void inspectFile(event.target.files?.[0]) }} />
+    {packError && <span className={css.error} id="crate-pack-size-error" role="alert">{t(packError)}</span>}
+  </label>
+  const profileSelect = <label className={css.label}>{t('profile')}<select aria-label={t('profile')} className={css.select} value={profile} disabled={busy} onChange={event => {
     if (choices.some(row => row.selection.kind === 'registry' || !row.included) && !window.confirm(t('discardExportDraft'))) return
     setProfile(event.target.value)
   }}>{profiles.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
@@ -777,7 +907,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     <span className={css.muted}>{t('currentRunningProfile')}: {currentRuntimeProfile || t('none')}</span>
     <div data-field="environmentList">
       {profiles.map(item => <div key={item.name} className="dsh-crate-environment-row" data-environment={item.name}>
-        <div><strong>{item.name}</strong>{item.name === currentRuntimeProfile ? <span className={css.muted}> · {t('currentRunningProfile')}</span> : openedNames.includes(item.name) ? <span className={css.muted}> · {t('openedState')}</span> : null}{runtime?.desktopRestartConfigured === true && runtime.defaultProfile === item.name ? <span className={css.muted}> · {t('defaultEnvironment')}</span> : null}</div>
+        <div><strong data-field="environmentName" tabIndex={-1}>{item.name}</strong>{item.name === currentRuntimeProfile ? <span className={css.muted}> · {t('currentRunningProfile')}</span> : openedNames.includes(item.name) ? <span className={css.muted}> · {t('openedState')}</span> : null}{runtime?.desktopRestartConfigured === true && runtime.defaultProfile === item.name ? <span className={css.muted}> · {t('defaultEnvironment')}</span> : null}</div>
         <div className="dsh-crate-environment-actions">
           {desktopMode === 'single' ? <button className="dsh-crate-secondary" type="button" disabled={busy || item.name === currentRuntimeProfile} onClick={() => setSwitchPrompt({ target: item.name, imported: false, partial: false })}>{t(item.name === currentRuntimeProfile ? 'active' : runtime?.desktopRestartConfigured === true ? 'restartDesktop' : runtime?.openConfigured === true ? 'openEnvironment' : 'switchNow')}</button> : null}
           {runtime?.desktopRestartConfigured === true ? <details><summary>{t('desktopMore')}</summary>
@@ -811,7 +941,8 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
     <div className={css.tabs} role="tablist">
       {(['export', 'import', 'inspect', 'verify', 'history'] as Tab[]).map(item => <button key={item} className={css.tab} data-active={tab === item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{t(item)}</button>)}
     </div>
-      {error ? <div><FailureSummary value={errorReport(error)} t={t} /><DetailsButton value={errorReport(error)} t={t} /></div> : null}
+    {historyNotSaved && tab !== 'history' ? <p className={css.error} role="alert" data-field="historyNotSaved">{t('historyNotSaved')}</p> : null}
+    {error ? <div><FailureSummary value={errorReport(error)} t={t} /><DetailsButton value={errorReport(error)} t={t} /></div> : null}
     {tab === 'export' ? <div className={css.form}>
       {profiles.length === 0 ? <p className={css.muted}>{t('noProfiles')}</p> : <>
         <h3 className="dsh-crate-section-title">{t('exportHeading')}</h3>
@@ -835,13 +966,22 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
           if (value !== 'custom') setChoices(rows => rows.map(row => ({ ...row, artifactMode: value === 'freeze' ? 'embedded' : 'reference-only' })))
         }}><option value="share">{t('sharePreset')}</option><option value="freeze">{t('freezePreset')}</option><option value="custom">{t('customPreset')}</option></select></label>
         {modelCatalog.length > 0 && <fieldset><legend>{t('modelApi')}</legend>{modelCatalog.map(name => <label key={name}><input type="checkbox" checked={modelProviders.includes(name)} disabled={busy} onChange={event => setModelProviders(current => event.target.checked ? [...current, name] : current.filter(item => item !== name))} />{name}</label>)}</fieldset>}
+        <label><input type="checkbox" checked={keepWorkspacePaths} disabled={busy} aria-describedby="crate-workspace-hint"
+          onChange={event => {
+            setKeepWorkspacePaths(event.target.checked)
+            setExportPlan(undefined); setReviewedSelection(''); setDownloadSelection('')
+          }} /> {t('keepWorkspacePaths')}</label>
+        <p className={css.muted} id="crate-workspace-hint">{t('workspacePathsHint')}</p>
         <label className={css.label}>{t('requiredSecrets')}
           <input className={css.file} value={secretNames} disabled={busy} autoComplete="off" spellCheck={false} aria-describedby="crate-secret-hint" aria-invalid={invalidSecretNames} onChange={event => setSecretNames(event.target.value)} />
         </label>
         <p className={css.muted} id="crate-secret-hint">{t('secretNamesHint')}</p>
         {invalidSecretNames ? <p className={css.error} role="alert">{t('invalidSecretNames')}</p> : null}</details>
         {exportPlan ? <div className={css.inventory} data-field="exportPreview">
-          <SizePreview value={exportPlan.sizePreview} stale={reviewedSelection !== exportSignature} t={t} />
+          <SizePreview value={exportPlan.sizePreview} stale={reviewedSelection !== exportSignature} exported={downloadSelection === exportSignature} t={t} />
+          {keepWorkspacePaths || Number(exportPlan.workspacePathsRemoved) > 0
+            ? <strong data-field="workspacePaths">{t(keepWorkspacePaths ? 'workspacePathsKept' : 'workspacePathsRemoved')}</strong>
+            : null}
           {isObject(exportPlan.modelApi) && <details open><summary>{t('modelApi')}</summary><pre>{display(exportPlan.modelApi)}</pre></details>}
           {Array.isArray(exportPlan.requiredSecrets) && exportPlan.requiredSecrets.length > 0 ? <><strong>{t('requiredSecrets')}</strong><span data-field="reviewedSecrets">{exportPlan.requiredSecrets.join(', ')}</span></> : null}
           <details><summary>{t('portableData')} · {objects(exportPlan.dataInventory).length}</summary><p>{t('privacyReview')}</p>
@@ -878,7 +1018,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
           </> : null}
         </div> : null}
         <div className="dsh-crate-export-actions"><button className={reviewedSelection === exportSignature ? 'dsh-crate-secondary' : css.button} type="button" disabled={busy || !profile || !catalogReady || !exportNames.length || invalidSecretNames} onClick={() => void previewExport()}>{busy ? t('working') : t('previewExport')}</button><button className={css.button} type="button" disabled={busy || !profile || invalidSecretNames || reviewedSelection !== exportSignature} onClick={() => { if (choices.some(row => row.included && row.artifactMode === 'reference-only')) setConfirmReference(true); else void run('export', { ...exportBody, planId: exportPlan?.planId }) }}>{busy ? t('exporting') : t('exportButton')}</button>{reviewedSelection !== exportSignature ? <span className={css.muted}>{t('previewFirst')}</span> : null}</div>
-        {!busy && downloadSelection === exportSignature && isObject(report) && typeof report.downloadName === 'string' ? <a href={`/dsh-crate/download?name=${encodeURIComponent(report.downloadName)}`}>{t('download')}</a> : null}
+        {!busy && downloadSelection === exportSignature && isObject(report) && typeof report.downloadName === 'string' ? <DownloadLink key={report.downloadName} name={report.downloadName} t={t} onStart={() => setToast(undefined)} /> : null}
         <ExportPlugins value={downloadSelection === exportSignature ? report : undefined} t={t} />
         <Report value={downloadSelection === exportSignature ? report : undefined} t={t} />
       </>}
@@ -896,16 +1036,18 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
       <ImportVersionChoices key={`${file?.name}:${file?.lastModified}:${importMode}:${choiceTarget}:${compatibilityPolicy}`} problems={importProblems(report)} prepared={replacement} t={t}
         query={(packageName, version) => request('registry-versions', { profileName: currentRuntimeProfile || profile, packageName, version, details: true })}
         apply={prepareVersions} clear={() => { setReplacement(undefined); setReport(undefined) }} onError={openDetails} />
-      {!maintenanceTarget && (importMode === 'add' || importMode === 'update') ? <IncrementalImport choiceRevision={replacementId} file={file} target={existingImportTarget} mode={importMode} compatibilityPolicy={compatibilityPolicy} t={t} onBusy={setBusy} onResult={incrementalResult} send={async body => { if (!file) throw Error(t('choosePack')); try { return await request('import', { ...body, replacementId, packBase64: await toBase64(file) }) } catch (caught) { return requestFailure(caught) } }} /> : null}
+      {!maintenanceTarget && (importMode === 'add' || importMode === 'update') ? <IncrementalImport choiceRevision={replacementId} file={file} target={existingImportTarget} mode={importMode} compatibilityPolicy={compatibilityPolicy} t={t} onBusy={setBusy} onResult={incrementalResult} send={async body => { if (!file) throw Error(t('choosePack')); try { return await requestWithHistory('import', { ...body, replacementId, ...await fileFields(file) }) } catch (caught) { return requestFailure(caught) } }} /> : null}
       {report && (importMode === 'new' || importMode === 'overwrite') ? <ImportPreview value={report} t={t} targetProfile={(importMode === 'overwrite' ? (importTarget || profiles[0]?.name) : importTarget) || undefined} overwrite={importMode === 'overwrite'} /> : null}
       {report ? <ImportSuccess value={report} t={t} /> : null}
       {report ? <Report value={report} t={t} showFailure={importMode === 'add' || importMode === 'update' || resultOf(report).canContinue !== false} /> : null}
       {maintenanceTarget ? <button className={css.button} disabled={busy || !file || !canImport} onClick={() => void maintenanceImport()}>{t('maintenanceImport')}</button> : null}
-      {!maintenanceTarget && (importMode === 'new' || importMode === 'overwrite') ? <button className={css.button} type="button" disabled={busy || !file || !canImport || (importMode === 'overwrite' && !existingImportTarget)} onClick={() => void importPack()}>{busy ? t('working') : t('importButton')}</button> : null}
+      {!maintenanceTarget && (importMode === 'new' || importMode === 'overwrite') ? <button ref={importButton} className={css.button} type="button" disabled={busy || !file || !canImport || (importMode === 'overwrite' && !existingImportTarget)} onClick={() => void importPack()}>{busy ? t('working') : t('importButton')}</button> : null}
     </fieldset> : null}
-    {tab === 'inspect' ? <div className={css.form}>{input}<Report value={report} t={t} /><button className={css.button} type="button" disabled={busy || !file} onClick={async () => { if (file) await run('inspect', { packBase64: await toBase64(file) }) }}>{busy ? t('working') : t('inspectButton')}</button></div> : null}
+    {tab === 'inspect' ? <div className={css.form}>{input}<Report value={report} t={t} /><button className={css.button} type="button" disabled={busy || !file} onClick={async () => { if (file) await run('inspect', { ...await fileFields(file) }) }}>{busy ? t('working') : t('inspectButton')}</button></div> : null}
     {tab === 'verify' ? <div className={css.form}>{profiles.length === 0 ? <p className={css.muted}>{t('noProfiles')}</p> : <>{profileSelect}<button className={css.button} type="button" disabled={busy || !profile} onClick={() => void run('verify', { profileName: profile, mode: 'web' })}>{busy ? t('working') : t('verifyButton')}</button><VerifyReport value={report} t={t} /></>}</div> : null}
-    {tab === 'history' ? <ul className={css.history}>{history.length === 0 ? <li className={css.muted}>{t('noHistory')}</li> : history.map((item, index) => <li className={css.historyItem} key={`${item.time}-${index}`}><span>{item.time} · {(['export', 'import', 'inspect', 'verify'].includes(item.action ?? '') ? t(item.action as Tab) : item.action)} · {item.profile ?? item.pack ?? ''}</span><strong>{statusLabel(item.status, t)}</strong><DetailsButton value={item} t={t} /></li>)}</ul> : null}
+    {tab === 'history' && historyLoad === 'failed' ? <p className={css.error} role="alert">{t('historyUnavailable')}</p> : null}
+    {tab === 'history' && historyLoad === 'loading' ? <p role="status">{t('working')}</p> : null}
+    {tab === 'history' && historyLoad === 'ready' ? <ul className={css.history}>{history.length === 0 ? <li className={css.muted}>{t('noHistory')}</li> : history.map((item, index) => <li className={css.historyItem} key={`${item.time}-${index}`}><span>{item.time} · {(['export', 'import', 'inspect', 'verify'].includes(item.action ?? '') ? t(item.action as Tab) : item.action)} · {item.profile ?? item.pack ?? ''}</span><strong>{statusLabel(item.status, t)}</strong><DetailsButton value={item} t={t} /></li>)}</ul> : null}
     </div>
     <div className="dsh-crate-page" hidden={subpage === null} data-field="pluginSubpage">
       <header className="dsh-crate-subpage-header">
@@ -914,7 +1056,7 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
           <p className={css.muted}>{subpage === 'runtime-plugins' ? currentRuntimeProfile || t('none') : profile}</p></div>
       </header>
       <div className="dsh-crate-page" hidden={subpage !== 'export-plugins'} data-field="exportPluginsPage">
-        {catalogReady ? <ExportSelection key={profile} rows={choices} catalog={catalog} disabled={busy} t={t}
+        {catalogReady ? <ExportSelection key={profile} active={subpage === 'export-plugins'} rows={choices} catalog={catalog} disabled={busy} t={t}
           onChange={rows => { setChoices(rows); setPreset('custom') }} onError={openDetails}
           query={packageName => request('registry-versions', { profileName: profile, packageName })} /> : <p className={css.muted}>{t('catalogUnavailable')}</p>}
         <button type="button" className={css.button} onClick={closeSubpage}>{t('doneSelecting')}</button>
@@ -950,21 +1092,21 @@ export function DshCratePage({ t, agentBridge }: PageProps) {
       </div>
     </div>
     {openedLink ? <p role="status" data-field="openedEnvironment">{t('environmentOpened')} <a href={openedLink.url} target="_blank" rel="noopener noreferrer">{t('openEnvironment')}: {openedLink.name}</a></p> : null}
-    {switchPrompt ? <SwitchConfirmation key={switchPrompt.target + String(switchPrompt.replace)} target={switchPrompt.target} imported={switchPrompt.imported} partial={switchPrompt.partial} available={runtime?.desktopRestartConfigured === true || runtime?.restartConfigured === true || runtime?.openConfigured === true} desktop={runtime?.openConfigured === true} restartDesktop={runtime?.desktopRestartConfigured === true} replace={switchPrompt.replace} onCancel={() => setSwitchPrompt(undefined)} onConfirm={makeDefault => runtime?.desktopRestartConfigured === true ? void desktopOperation(switchPrompt.target, switchPrompt.replace ? 'replace' : 'switch', makeDefault) : void switchSelectedProfile(switchPrompt.target)} t={t} /> : null}
+    {switchPrompt ? <SwitchConfirmation key={switchPrompt.target + String(switchPrompt.replace)} target={switchPrompt.target} imported={switchPrompt.imported} partial={switchPrompt.partial} available={runtime?.desktopRestartConfigured === true || runtime?.restartConfigured === true || runtime?.openConfigured === true} desktop={runtime?.openConfigured === true} restartDesktop={runtime?.desktopRestartConfigured === true} replace={switchPrompt.replace} onCancel={cancelSwitch} onConfirm={makeDefault => runtime?.desktopRestartConfigured === true ? void desktopOperation(switchPrompt.target, switchPrompt.replace ? 'replace' : 'switch', makeDefault) : void switchSelectedProfile(switchPrompt.target)} t={t} /> : null}
     {newProfileDialogOpen ? <div className={css.modalBackdrop} role="presentation">
-      <div className={css.modal} role="dialog" aria-modal="true" aria-labelledby="dsh-crate-new-profile-title">
+      <div className={css.modal} role="dialog" aria-modal="true" aria-labelledby="dsh-crate-new-profile-title" onKeyDown={event => confirmationKey(event, cancelNewProfile)}>
         <h3 id="dsh-crate-new-profile-title">{t('newProfileName')}</h3>
         <p>{t('confirmImport')}</p>
         <label className={css.label}>{t('newProfileName')}<input autoFocus className={css.file} value={newProfileDraft} onChange={event => { setNewProfileDraft(event.target.value); setNewProfileDialogError('') }} /></label>
         {newProfileDialogError ? <p className={css.error} role="alert">{newProfileDialogError}</p> : null}
         <div className={css.modalActions}>
-          <button className={css.button} type="button" onClick={() => setNewProfileDialogOpen(false)}>{t('cancel')}</button>
+          <button className={css.button} type="button" onClick={cancelNewProfile}>{t('cancel')}</button>
           <button className={css.button} type="button" onClick={() => void confirmNewProfileImport()}>{t('importButton')}</button>
         </div>
       </div>
     </div> : null}
     {confirmReference ? <ReferenceConfirmation evidence={objects(exportPlan?.referencePlugins)} rows={choices.filter(row => row.included && row.artifactMode === 'reference-only')} t={t} onCancel={() => setConfirmReference(false)} onConfirm={() => { setConfirmReference(false); void run('export', { ...exportBody, planId: exportPlan?.planId, confirmReferences: true }) }} /> : null}
     {detail ? <ReportDialog key={`report-${detail.key}`} value={detail.value} t={t} bridge={agentBridge} onClose={() => setDetail(undefined)} /> : null}
-    {toast ? <Toast key={toast.key} text={toast.text} onDone={() => setToast(undefined)} /> : null}
+    {toast && !switchPrompt && !newProfileDialogOpen ? <Toast key={toast.key} text={toast.text} onDone={() => setToast(undefined)} /> : null}
   </div></ReportContext.Provider>
 }

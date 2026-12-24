@@ -12,7 +12,8 @@ from pathlib import Path
 def running(target):
     shell=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
     query="$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:CRATE_PATCH_EXE }).Count"
-    result=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',query],env=dict(os.environ,CRATE_PATCH_EXE=str(target/'DeepSeek Harness.exe')),capture_output=True,text=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=30)
+    # 进程数量仅含 ASCII 数字。保留原始字节，避免用 Python 的默认编码解码本地化错误流。
+    result=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',query],env=dict(os.environ,CRATE_PATCH_EXE=str(target/'DeepSeek Harness.exe')),capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=30)
     if result.returncode:raise RuntimeError('无法确认目标进程状态，未修改程序')
     return int(result.stdout.strip())>0
 

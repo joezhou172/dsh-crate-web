@@ -116,6 +116,43 @@ def _zip_info(name: str) -> zipfile.ZipInfo:
     return info
 
 
+def _upgrade_legacy_manifest(manifest: dict[str, Any], lock: dict[str, Any]) -> None:
+    """仅在重新封装格式 1 时，从已校验的内容生成新版清单，不推断原导出范围。"""
+    if manifest["schemaVersion"] != 1:
+        return
+    rows = lock["plugins"]
+    references = [row["name"] for row in rows if row["artifact"]["mode"] == "reference-only"]
+    secrets = list(manifest.get("requiredSecrets", []))
+    environment = manifest["environment"]
+    manifest.update(
+        schemaVersion=2,
+        exportMode="custom",
+        dataInventory=[{"name": name, "classification": "secret-name-only"} for name in secrets],
+        completeness={
+            "embedded": [row["name"] for row in rows if row["artifact"]["mode"] == "embedded"],
+            "referenceOnly": references,
+            "secretNameOnly": secrets,
+            "excluded": [],
+            "unsupported": [],
+            "hostDependencies": [
+                {"name": "Node.js", "version": environment["node"]["version"]},
+                {"name": "DSH runtime", "version": environment["dsh"]["version"]},
+            ],
+            "offlineRestorable": "NO" if references else "UNPROVEN",
+            "verification": "UNTESTED",
+            "reason": "由格式 1 迁移包重新封装。原包未记录排除项和不支持项，离线恢复尚未验证。",
+        },
+    )
+
+
+def prepare_bundle_schema(data: PackData) -> None:
+    """换版或适配宿主后，多个补丁需要锁文件格式 2 和至少格式 3 的清单。"""
+    if any(isinstance(row.get("bundle", {}).get("patch"), list) for row in data.plugins_lock["plugins"]):
+        _upgrade_legacy_manifest(data.manifest, data.plugins_lock)
+        data.plugins_lock["schemaVersion"] = 2
+        data.manifest["schemaVersion"] = max(3, data.manifest["schemaVersion"])
+
+
 def create(data: PackData, destination: str | os.PathLike[str], *, compression: str | None = None) -> Path:
     """Create one `.dshcrate` atomically and return its path.
 
@@ -132,6 +169,7 @@ def create(data: PackData, destination: str | os.PathLike[str], *, compression: 
     if compression:
         from .compression import encode
         encoded, transport = encode(plugin_artifacts, plugins_lock, compression)
+        _upgrade_legacy_manifest(manifest, plugins_lock)
         manifest.update(schemaVersion=4, transport=transport)
         entries = _payload_entries(profile_files, _json_bytes(plugins_lock), {})
         entries.update(encoded)

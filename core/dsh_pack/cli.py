@@ -133,6 +133,8 @@ def _export_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParse
     parser.add_argument("--compression", choices=("fast", "compact"))
     parser.add_argument("--plugin-selection-json")
     parser.add_argument("--model-provider", action="append", default=[])
+    parser.add_argument("--keep-workspace-paths", action=argparse.BooleanOptionalAction, default=False,
+                        help="保留工作区绝对路径，分享时可能暴露本机目录")
     parser.add_argument("--freeze-preview", action="store_true")
     parser.set_defaults(handler=_run_export)
 
@@ -338,6 +340,7 @@ def _run_export(args: argparse.Namespace) -> int:
                 selections=tuple(json.loads(Path(args.plugin_selection_json).read_text(encoding="utf-8"))) if args.plugin_selection_json else None,
                 required_secrets=tuple(args.required_secret),
                 model_providers=tuple(args.model_provider),
+                keep_workspace_paths=args.keep_workspace_paths,
                 plugin_options=plugin_options,
                 include_installation_bundles=args.include_installed_bundles,
                 export_mode=args.preset,

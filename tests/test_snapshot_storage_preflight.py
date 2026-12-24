@@ -54,6 +54,186 @@ class SnapshotStoragePreflightTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(rejected["error"]["code"], "PORTABLE_DATA_OVERWRITE_FORBIDDEN")
 
+    def maintenance_commit(self, mode="update"):
+        import json
+        import os
+        import shutil
+        from dsh_pack.maintenance import run
+        from dsh_pack.snapshot import save_json
+        self.job = self.home / ".dsh-pack/maintenance/fixture/job.json"
+        self.job.parent.mkdir(parents=True)
+        self.report = self.job.with_name("result.json")
+        self.profile = self.home / "profiles/moved"
+        shutil.copytree(self.pack.parent / "home/profiles/sample", self.profile)
+        self.stored, self.added, self.second = [self.home / path for path in self.files]
+        self.original = b'{ "kind": "before", "keep": true }\r\n'
+        self.stored.parent.mkdir()
+        self.stored.write_bytes(self.original)
+        save_json(self.job, {"home": str(self.home), "target": "moved", "args": [
+            "import", str(self.pack), "--dsh-home", str(self.home), "--target-profile", "moved",
+            "--incremental", mode, "--os-name", "test", "--os-version", "test", "--json",
+            "--node-version", "unknown", "--dsh-version", "unknown", "--no-process-secrets"]})
+        with patch.dict(os.environ):
+            os.environ.pop("DSH_PACK_MAINTENANCE_JOB", None)
+            with patch("dsh_pack.export._npm_pack", side_effect=artifact):
+                self.result = run(self.job)
+        self.assertEqual(self.result["status"], "awaiting-boot", self.result.get("error"))
+        self.journal, = (self.home / ".dsh-pack/snapshots").glob("*/transaction.json")
+        self.stage = self.journal.parent / "session-stage"
+        self.assertEqual(json.loads(self.journal.read_bytes())["status"], "complete")
+        self.assertEqual(self.stored.read_bytes() != self.original, mode == "update")
+        self.assertTrue(self.added.is_file() and self.second.is_file())
+
+    def assert_maintenance_rollback(self):
+        import json
+        from dsh_pack.maintenance import run
+        self.assertTrue(run(self.job, rollback=True)["restored"])
+        self.assertEqual(self.stored.read_bytes(), self.original)
+        self.assertFalse(self.added.exists() or self.second.exists())
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(json.loads(self.journal.read_bytes())["status"], "restored")
+
+    def test_maintenance_add_boot_failure_removes_only_added_storage(self):
+        self.maintenance_commit("add")
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_update_boot_failure_restores_exact_bytes(self):
+        self.maintenance_commit()
+        self.assert_maintenance_rollback()
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_commit_survives_missing_final_report(self):
+        from dsh_pack.snapshot import save_json
+        self.maintenance_commit()
+        save_json(self.report, {"status": "snapshot", "before": self.result["before"]})
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_success_discards_storage_only_after_matching_boot(self):
+        from dsh_pack.incremental import recover_interrupted
+        from dsh_pack.snapshot import save_json
+        self.maintenance_commit()
+        current = self.stored.read_bytes()
+        self.assertTrue(self.stage.is_dir())
+        save_json(self.report, {"status": "ready", "target": "unrelated"})
+        recover_interrupted(self.home, "moved")
+        self.assertTrue(self.stage.is_dir())
+        save_json(self.report, {**self.result, "status": "ready"})
+        recover_interrupted(self.home, "moved")
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(self.stored.read_bytes(), current)
+        self.assertTrue(self.added.is_file() and self.second.is_file())
+
+    def test_maintenance_cannot_rollback_confirmed_boot(self):
+        from dsh_pack.maintenance import run
+        from dsh_pack.snapshot import save_json
+        self.maintenance_commit()
+        save_json(self.report, {**self.result, "status": "ready"})
+        paths = (self.report, self.journal, self.stored, self.added, self.second)
+        committed = [path.read_bytes() for path in paths]
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        self.assertEqual([path.read_bytes() for path in paths], committed)
+        self.assertTrue(self.stage.is_dir())
+
+    def test_maintenance_retry_preserves_modified_storage(self):
+        import json
+        from dsh_pack.maintenance import run
+        self.maintenance_commit()
+        published = self.stored.read_bytes()
+        self.stored.write_bytes(b'{"newer":true}')
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        status = json.loads(self.report.read_bytes())
+        self.assertEqual(status["status"], "recovery-failed")
+        self.assertFalse(status["restored"])
+        self.assertEqual(self.stored.read_bytes(), b'{"newer":true}')
+        self.assertTrue(self.stage.is_dir())
+        self.stored.write_bytes(published)
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_does_not_remove_same_name_replacement(self):
+        from dsh_pack.maintenance import run
+        self.maintenance_commit("add")
+        original = self.added.read_bytes()
+        self.added.rename(self.added.with_suffix(".saved"))
+        self.added.write_bytes(original)
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        self.assertEqual(self.added.read_bytes(), original)
+        self.assertTrue(self.stage.is_dir())
+
+    def test_maintenance_damaged_original_cannot_claim_success(self):
+        from dsh_pack.maintenance import run
+        self.maintenance_commit()
+        backup = self.stage / "original" / self.stored.relative_to(self.home)
+        backup.write_bytes(b"{}")
+        published = self.stored.read_bytes()
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        self.assertEqual(self.stored.read_bytes(), published)
+        self.assertTrue(self.stage.is_dir())
+
+    def test_maintenance_wrong_snapshot_cannot_release_or_revert(self):
+        from dsh_pack.incremental import target_lock
+        from dsh_pack.maintenance import run
+        from dsh_pack.snapshot import save_json
+        self.maintenance_commit()
+        current = self.stored.read_bytes()
+        wrong = {"snapshot": {"profile": self.result["preSnapshot"]}}
+        save_json(self.report, {**self.result, "status": "ready", "result": wrong})
+        with self.assertRaises(PackImportError) as blocked:
+            with target_lock(self.home, "moved"):
+                self.fail("启动尚未确认")
+        self.assertEqual(blocked.exception.code, "IMPORT_BUSY")
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        self.assertEqual(self.stored.read_bytes(), current)
+        self.assertTrue(self.stage.is_dir())
+        save_json(self.report, self.result)
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_retries_after_interrupted_storage_link(self):
+        import json
+        import os
+        from dsh_pack.maintenance import run
+        self.maintenance_commit()
+        with patch.dict(os.environ, {"DSH_PACK_ACTIVE_PROFILE": "other", "DSH_PACK_MAINTENANCE_JOB": "outer"}):
+            with patch("dsh_pack.incremental.os.link", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    run(self.job, rollback=True)
+            self.assertFalse(self.stored.exists())
+            self.assertTrue(self.stage.is_dir())
+            self.assertEqual(os.environ["DSH_PACK_ACTIVE_PROFILE"], "other")
+            self.assertEqual(os.environ["DSH_PACK_MAINTENANCE_JOB"], "outer")
+            self.assert_maintenance_rollback()
+            self.assertNotIn("recoveryError", json.loads(self.report.read_bytes()))
+            self.assertEqual(os.environ["DSH_PACK_MAINTENANCE_JOB"], "outer")
+
+    def test_maintenance_missing_journal_cannot_claim_success(self):
+        from dsh_pack.maintenance import run
+        self.maintenance_commit()
+        current = self.stored.read_bytes()
+        journal = self.journal.rename(self.journal.with_suffix(".saved"))
+        with self.assertRaises(ValueError):
+            run(self.job, rollback=True)
+        self.assertEqual(self.stored.read_bytes(), current)
+        self.assertTrue(self.stage.is_dir())
+        journal.rename(self.journal)
+        self.assert_maintenance_rollback()
+
+    def test_maintenance_duplicate_execution_leaves_pending_import_intact(self):
+        from dsh_pack.maintenance import run
+        self.maintenance_commit()
+        current = self.stored.read_bytes()
+        status = self.report.read_bytes()
+        with self.assertRaises(PackImportError) as blocked:
+            run(self.job)
+        self.assertEqual(blocked.exception.code, "IMPORT_BUSY")
+        self.assertEqual(self.report.read_bytes(), status)
+        self.assertEqual(self.stored.read_bytes(), current)
+        self.assertTrue(self.stage.is_dir())
+        self.assert_maintenance_rollback()
+
     def test_incremental_mixed_storage_and_stale_plan(self):
         from dataclasses import replace
         profile = self.home / "profiles/moved"

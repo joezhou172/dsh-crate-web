@@ -146,7 +146,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(json.loads((self.prepared / 'prepared.json').read_text())['profile'], {'name': 'target', 'path': str(self.target)})
 
     def test_pnpm_records_survive_both_staging_moves(self):
-        from dsh_pack.importer import relocate_pnpm_records
+        from dsh_pack.importer import _commit_prepared_profile, relocate_pnpm_records
         outer = self.target.parent / 'stage'
         inner = self.target.parent / '.stage.dsh-pack-123'
         bins = inner / 'node_modules/.bin'
@@ -157,7 +157,8 @@ class SnapshotTests(unittest.TestCase):
         state = Path('node_modules/.pnpm-workspace-state-v1.json')
         (inner / state).write_text(json.dumps({'projects': {str(inner): {'hasModulesDir': True}}, 'timestamp': 7}))
         relocate_pnpm_records(inner, outer)
-        inner.rename(outer)
+        # 与实际导入使用同一路径，覆盖 Windows 短暂占用后的提交。
+        _commit_prepared_profile(inner, outer)
         relocate_pnpm_records(outer, self.target)
         self.assertEqual(json.loads((outer / state).read_bytes()), {'projects': {str(self.target): {'hasModulesDir': True}}, 'timestamp': 7})
         self.assertEqual((outer / 'node_modules/.bin/cli').read_bytes(),

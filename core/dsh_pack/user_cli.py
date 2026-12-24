@@ -210,6 +210,8 @@ def _export_core_args(args: argparse.Namespace, home: Path) -> list[str]:
         argv.append("--include-installed-bundles")
     _append_repeated(argv, "--required-secret", args.required_secret)
     _append_repeated(argv, "--model-provider", args.model_provider)
+    if args.keep_workspace_paths:
+        argv.append("--keep-workspace-paths")
     if args.preset != "custom":
         _append_option(argv, "--preset", args.preset)
     _append_option(argv, "--data-selection-json", args.data_selection_json)
@@ -416,6 +418,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--plan-only", action="store_true", help="preview export contents without writing a Crate")
     export.add_argument("--required-secret", action="append", default=[], metavar="NAME")
     export.add_argument("--model-provider", action="append", default=[], metavar="PROVIDER")
+    export.add_argument("--keep-workspace-paths", action="store_true", help="保留工作区绝对路径，分享时可能暴露本机目录")
     export.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     export.add_argument("--dsh-home", help="DSH_HOME used for Profile-name resolution and reports")
     export.set_defaults(handler=_run_export)

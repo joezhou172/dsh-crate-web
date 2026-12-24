@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import PackImportError
-from .pack import create, read, sha256_bytes
+from .pack import create, prepare_bundle_schema, read, sha256_bytes
 from .validation import validate_archive_path
 
 
@@ -94,11 +94,9 @@ def adapt_data(data, target_version, host_bundles, modules):
                         "source": "verified-target-installation", "sha256": sha256_bytes(content)})
     if not changes:
         _fail("源包没有可核验的官方 Bundle，不能仅改写版本要求")
-    if any(isinstance(row.get('bundle', {}).get('patch'), list) for row in result.plugins_lock['plugins']):
-        result.plugins_lock['schemaVersion'] = 2
-        result.manifest['schemaVersion'] = max(3, result.manifest['schemaVersion'])
     result.profile_files["package.json"] = json.dumps(manifest, ensure_ascii=False).encode()
     result.manifest["environment"]["dsh"]["version"] = target_version
+    prepare_bundle_schema(result)
     for dep in result.manifest.get("completeness", {}).get("hostDependencies", []):
         if dep.get("name") == "DSH runtime":
             dep["version"] = target_version

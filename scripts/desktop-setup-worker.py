@@ -13,13 +13,19 @@ from ctypes import wintypes
 def restart_arguments(root):
     """只保留实际主进程的窗口数据目录与已有调试端点；不猜测启动参数。"""
     shell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    query = "$ErrorActionPreference='Stop'; $owned=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:CRATE_PATCH_EXE }); @($owned | Where-Object { $owned.ProcessId -notcontains $_.ParentProcessId -and $_.CommandLine -notmatch '--type[= ]' } | Select-Object -ExpandProperty CommandLine) | ConvertTo-Json -Compress"
+    # Windows PowerShell 的默认代码页可能无法表示用户数据目录。约定只在本次子进程写出 UTF-8 JSON。
+    query = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+        "$owned=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:CRATE_PATCH_EXE }); "
+        "@($owned | Where-Object { $owned.ProcessId -notcontains $_.ParentProcessId -and $_.CommandLine -notmatch '--type[= ]' } "
+        "| Select-Object -ExpandProperty CommandLine) | ConvertTo-Json -Compress"
+    )
     result = subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-Command', query],
                             env=dict(os.environ, CRATE_PATCH_EXE=str(root / 'DeepSeek Harness.exe')),
-                            capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
+                            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
     if result.returncode:
         raise RuntimeError('无法确认桌面启动参数，未修改程序')
-    lines = json.loads(result.stdout.strip() or '[]')
+    lines = json.loads(result.stdout.strip() or b'[]')
     if isinstance(lines, str): lines = [lines]
     if len(lines) > 1: raise RuntimeError('同一安装有多个桌面主进程；请先正常退出多余实例')
     if not lines: raise RuntimeError('原桌面已退出，无法确认原启动参数；未修改程序，请重新打开后再启用')

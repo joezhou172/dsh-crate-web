@@ -1,4 +1,5 @@
 import copy
+import gzip
 import json
 import shutil
 import os
@@ -37,6 +38,87 @@ class PartialImportTests(unittest.TestCase):
             self.assertEqual(result.installed_plugins[0]['name'], 'fixture-plugin')
             self.assertEqual(report['runtimeVerification'], 'UNTESTED')
         self.assertEqual(self.path.read_bytes(), before)
+
+    def _legacy(self):
+        data = read(self.path)
+        for key in ('exportMode', 'dataInventory', 'completeness', 'transport', 'integrity'):
+            data.manifest.pop(key, None)
+        data.manifest.update(schemaVersion=1, format='dshpack')
+        return data
+
+    def test_legacy_compatible_import_preserves_original_and_plugin(self):
+        source = create(self._legacy(), self.root / 'legacy.dshcrate')
+        before = source.read_bytes()
+        with compatible_pack(source, self.current) as (path, report):
+            prepared = read(path)
+            self.assertEqual(prepared.manifest['schemaVersion'], 4)
+            self.assertEqual(prepared.manifest['exportMode'], 'custom')
+            self.assertEqual(prepared.manifest['dataInventory'], [])
+            self.assertEqual(prepared.manifest['completeness']['embedded'], ['fixture-plugin'])
+            self.assertEqual(prepared.manifest['completeness']['offlineRestorable'], 'UNPROVEN')
+            self.assertEqual(prepared.manifest['completeness']['verification'], 'UNTESTED')
+            # 格式 4 会为安装规范化 gzip 封装，内部 tar 的每个字节都应保留。
+            original = read(source).plugin_artifacts
+            self.assertEqual(prepared.plugin_artifacts.keys(), original.keys())
+            for name, content in original.items():
+                self.assertEqual(gzip.decompress(prepared.plugin_artifacts[name]), gzip.decompress(content))
+            self.assertEqual(report['skippedPlugins'], [])
+            options = ImportOptions(current_environment=self.current, allow_environment_difference=True)
+            result = import_pack(path, self.root / 'target', options=options)
+            self.assertEqual(result.installed_plugins[0]['name'], 'fixture-plugin')
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(read(source).manifest['schemaVersion'], 1)
+
+    def test_legacy_recompression_does_not_overstate_offline_support(self):
+        data = self._legacy()
+        data.manifest['requiredSecrets'] = ['FIXTURE_KEY']
+        data.plugins_lock['plugins'][0]['artifact'] = {'mode': 'reference-only'}
+        data.plugin_artifacts.clear()
+        before = copy.deepcopy(data)
+        for mode in ('fast', 'compact'):
+            with self.subTest(mode=mode):
+                packed = read(create(data, self.root / (mode + '.dshcrate'), compression=mode))
+                info = packed.manifest['completeness']
+                self.assertEqual(info['referenceOnly'], ['fixture-plugin'])
+                self.assertEqual(info['embedded'], [])
+                self.assertEqual(info['secretNameOnly'], ['FIXTURE_KEY'])
+                self.assertEqual(info['offlineRestorable'], 'NO')
+                self.assertEqual(info['verification'], 'UNTESTED')
+                self.assertEqual(data, before)
+
+    def test_recompression_rejects_incomplete_modern_manifest(self):
+        data = read(self.path)
+        del data.manifest['completeness']
+        with self.assertRaisesRegex(DshPackError, 'manifest.completeness'):
+            create(data, self.root / 'invalid.dshcrate', compression='fast')
+
+    def test_legacy_host_adaptation_to_multiple_patches(self):
+        from dsh_pack.compatibility import adapted_pack
+        from dsh_pack.pack import sha256_bytes
+        name = '@deepseek-ai/fixture'
+        data = self._legacy()
+        row = data.plugins_lock['plugins'][0]
+        row.update(name=name, artifact={'mode': 'reference-only'},
+                   bundle={'enabled': True, 'order': 0, 'patch': 'old.yml'})
+        row['runtime'].update(source='installation-anchor', version='0.2.0')
+        data.plugin_artifacts.clear()
+        data.profile_files['package.json'] = json.dumps({'dependencies': {name: '0.2.0'}}).encode()
+        source = create(data, self.root / 'anchor.dshcrate')
+        package = {'name': name, 'version': '0.2.9', 'dsh': {'bundle': {'patch': ['a.yml', 'b.yml']}}}
+        folder = self.root / name
+        folder.mkdir(parents=True)
+        files = {'package.json': json.dumps(package).encode(), 'a.yml': b'[]\n', 'b.yml': b'[]\n'}
+        for filename, content in files.items():
+            (folder / filename).write_bytes(content)
+        host = {name: {'manifest': package, 'files': {f: sha256_bytes(b) for f, b in files.items()}}}
+        with adapted_pack(source, '0.2.9', host, self.root) as (path, report):
+            result = read(path)
+            self.assertEqual(result.plugins_lock['schemaVersion'], 2)
+            self.assertEqual(result.manifest['completeness']['embedded'], [name])
+            self.assertEqual(result.manifest['completeness']['referenceOnly'], [])
+            self.assertEqual(result.manifest['environment']['dsh']['version'], '0.2.9')
+            self.assertEqual(report['runtimeVerification'], 'UNTESTED')
+        self.assertEqual(read(source).manifest['schemaVersion'], 1)
 
     def test_one_failed_reference_keeps_unrelated_embedded_plugin(self):
         data = read(self.path)

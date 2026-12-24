@@ -3,14 +3,18 @@ import { openProfile, openedProfiles, closeOpenedProfile, closeOpenedProfiles } 
 import { desktopControl, desktopControlState } from './desktop-control.ts'
 import { CrateSetup, locateDesktopRoot } from './setup.ts'
 import { isSafeProfileName } from './profile-name.ts'
+import { MAX_BODY_BYTES, UPLOAD_TYPE } from './pack-request.ts'
+import { clearInterruptedUploads, readPackUpload } from './pack-upload.ts'
 import { sealChoices, selectedPack } from './import-choices.ts'
 import { readRuntimeInventory } from '../runtime-inventory.mjs'
 /** Host half: a small local HTTP bridge to the installed dsh-crate Core CLI. */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { installWindowsRunnerHook, prepareWindowsRunner, windowsTerminalRuntime, type SandboxHook, type WindowsTerminalConfig } from './windows-terminal.ts'
-import { createReadStream } from 'node:fs'
-import { access, copyFile, rename, lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { BigIntStats } from 'node:fs'
+import { access, copyFile, lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -18,14 +22,13 @@ import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { readHistory, record } from './history.ts'
+import { readHistory, record as appendHistory, type HistoryItem } from './history.ts'
 import { copyPackage, desktopRuntimeRoot, hostRuntimeVersion, materializeDesktopModules, rejectRequest, writeDesktopHostBundles } from './desktop.ts'
 import { bundledPnpmPath, hostRuntime } from './host-runtime.ts'
 import { prepareVerifyArgs } from './verify.ts'
 
 const API_PATH = '/dsh-crate/api'
 const DOWNLOAD_PATH = '/dsh-crate/download'
-const MAX_BODY_BYTES = 64 * 1024 * 1024
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/
 const SAFE_PLUGIN_NAME = /^@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?$/
 const SAFE_OPERATION_ID = /^[0-9a-f-]{36}$/i
@@ -96,6 +99,17 @@ function failMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+// 历史记录是操作完成后的附加信息。写入失败不能覆盖已生效的结果或 Core 的错误原因。
+async function record(path: string, item: HistoryItem): Promise<HistoryItem> {
+  try {
+    return await appendHistory(path, item)
+  } catch {
+    const message = '历史记录未保存，请检查历史文件和写入权限。 / History not saved. Check the history file and write permissions.'
+    console.warn(message)
+    return { ...item, status: 'DEGRADED', code: 'HISTORY_WRITE_FAILED', message }
+  }
+}
+
 function safeProfileName(value: unknown, label: string): string {
   if (!isSafeProfileName(value)) {
     throw new Error(`${label}: invalid environment name. Chinese, letters, numbers and spaces are allowed; paths, reserved system names and trailing dots are not.`)
@@ -103,11 +117,13 @@ function safeProfileName(value: unknown, label: string): string {
   return value
 }
 
-function safeName(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !SAFE_NAME.test(value)) {
-    throw new Error(`${label} must be a simple file or Profile name`)
-  }
-  return value
+function downloadDisposition(name: string): string {
+  if (SAFE_NAME.test(name)) return 'attachment; filename="' + name + '"'
+  // 新旧导出名末尾均有随机编号。只为合法环境生成的归档放行其余字符。
+  const match = /^(.+?)(?:-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)?-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.dshcrate$/su.exec(name)
+  if (!match || !isSafeProfileName(match[1])) throw Error('Invalid download name')
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+  return `attachment; filename="crate-${match[2]}.dshcrate"; filename*=UTF-8''${encoded}`
 }
 
 function safePluginName(value: unknown, label: string): string {
@@ -118,12 +134,20 @@ function safePluginName(value: unknown, label: string): string {
 }
 
 async function readRequest(req: IncomingMessage): Promise<JsonObject> {
+  const tooLarge = '请求超过 64 MiB，请缩小导出范围或使用 Core 命令行。 / Request exceeds 64 MiB. Export fewer items or use the Core CLI.'
+  if (Number(req.headers?.['content-length']) > MAX_BODY_BYTES) {
+    req.resume()
+    throw new Error(tooLarge)
+  }
   const chunks: Buffer[] = []
   let length = 0
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     length += bytes.length
-    if (length > MAX_BODY_BYTES) throw new Error('request body is too large')
+    if (length > MAX_BODY_BYTES) {
+      req.resume()
+      throw new Error(tooLarge)
+    }
     chunks.push(bytes)
   }
   if (length === 0) return {}
@@ -141,14 +165,64 @@ function decodePack(value: unknown): Buffer {
   return pack
 }
 
-async function ensureWorkspace(home: string): Promise<{ root: string; exports: string; work: string; history: string }> {
+type TemporaryFiles = Map<string, Pick<BigIntStats, 'dev' | 'ino' | 'birthtimeNs'>>
+
+// 只重新处理本实例已结束的请求。占用解除后同名文件可能已被替换。
+async function cleanTemporary(files: TemporaryFiles, deferred: TemporaryFiles) {
+  const waits = files === deferred ? [0] : [0, 25, 50, 100, 200]
+  await Promise.all([...files].map(async ([path, identity]) => {
+    deferred.delete(path)
+    for (const wait of waits) {
+      if (wait) await delay(wait)
+      try {
+        const current = await lstat(path, { bigint: true })
+        if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino ||
+            current.birthtimeNs !== identity.birthtimeNs) return
+        await rm(path, { force: true })
+        return
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') return
+        if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') break
+      }
+    }
+    deferred.set(path, identity)
+    console.warn('DSH Crate 临时文件仍被占用或无法移除，将在下次读取环境列表时重试。')
+  }))
+}
+
+async function ensureWorkspace(home: string, deferred: TemporaryFiles) {
   const root = join(home, '.dsh-pack')
   const exports = join(root, 'exports')
   const work = join(root, 'ui-work')
   const history = join(root, 'ui-history.json')
   await mkdir(exports, { recursive: true })
   await mkdir(work, { recursive: true })
-  return { root, exports, work, history }
+  // 仅登记本次请求独占创建的文件。并发请求即使创建失败，也不能清除他人的占用标记。
+  const owned: TemporaryFiles = new Map()
+  async function createTemporary(path: string) {
+    const file = await open(path, 'wx', 0o600)
+    try {
+      const { dev, ino, birthtimeNs } = await file.stat({ bigint: true })
+      owned.set(path, { dev, ino, birthtimeNs })
+    } catch (error) {
+      await file.close()
+      await rm(path, { force: true })
+      throw error
+    }
+    return file
+  }
+  async function temporary(path: string, data: string | Buffer) {
+    const file = await createTemporary(path)
+    try { await file.writeFile(data) } finally { await file.close() }
+    return path
+  }
+  async function cleanup() {
+    await cleanTemporary(owned, deferred)
+  }
+  const removeAfterCommit = (path: string, info: BigIntStats) => { owned.set(path, info) }
+  return { root, exports, work, history, createTemporary, temporary, cleanup, removeAfterCommit,
+    retryCleanup: () => cleanTemporary(deferred, deferred) }
 }
 
 async function bundledCorePath(): Promise<string | undefined> {
@@ -361,10 +435,34 @@ function operationDiagnostic(code: string, stage: string, item: string, message:
   }
 }
 
-async function savePack(work: string, action: string, value: unknown): Promise<string> {
-  const path = join(work, `${action}-${randomUUID()}.dshcrate`)
-  await writeFile(path, decodePack(value), { flag: 'wx' })
-  return path
+type Workspace = Awaited<ReturnType<typeof ensureWorkspace>> & { uploaded?: string }
+
+async function readBody(req: IncomingMessage, workspace: Workspace) {
+  const type = req.headers?.['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
+  if (type !== UPLOAD_TYPE) return readRequest(req)
+  // 路径只来自当前请求的工作区，不能由请求正文指定或跨请求复用。
+  const path = join(workspace.work, 'upload-' + process.pid + '-' + randomUUID() + '.dshcrate')
+  const fields = await readPackUpload(req, () => workspace.createTemporary(path))
+  workspace.uploaded = path
+  return fields
+}
+
+function savePack(workspace: Workspace, action: string, value: unknown) {
+  return workspace.uploaded ?? workspace.temporary(join(workspace.work, `${action}-${randomUUID()}.dshcrate`), decodePack(value))
+}
+
+async function clearExpiredPlans(work: string) {
+  for (const entry of await readdir(work, { withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const match = /^(export-plan|import-choice)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(json|json\.used|dshcrate)$/.exec(entry.name)
+    if (!match || (match[1] === 'import-choice' && match[2] === 'json.used')) continue
+    const file = join(work, entry.name)
+    const info = await lstat(file).catch(() => undefined)
+    const minutes = match[1] === 'export-plan' ? 20 : 24 * 60 + 5
+    if (info?.isFile() && Date.now() - info.mtimeMs > minutes * 60000) {
+      await rm(file, { force: true }).catch(() => console.warn('DSH Crate 暂时无法清理过期的预览文件。'))
+    }
+  }
 }
 
 async function readInstalledBundle(packagePath: string, location: string): Promise<JsonObject | undefined> {
@@ -614,8 +712,8 @@ async function createProfile(home: string, body: JsonObject, workspace: { root: 
     const error = operationDiagnostic('PROFILE_EXISTS', 'planning', profileName, `Profile already exists: ${profileName}`, 'No Profile was created or modified.', 'Choose a different Profile name, or delete the existing Profile first.')
     return { status: 'failed', command: 'create-profile', exitCode: 2, error }
   } catch (error) {
-    if (!isCommandNotFound(error)) throw error
-    // Expected: the Profile does not exist yet.
+    // 新建时 lstat 应报告目标不存在，其他错误仍然阻止写入。
+    if (!isObject(error) || error.code !== 'ENOENT') throw error
   }
 
   const runtime = hostRuntime()?.root
@@ -698,9 +796,8 @@ async function createProfile(home: string, body: JsonObject, workspace: { root: 
   return { status: 'ok', command: 'create-profile', exitCode: 0, profile: row ?? { name: profileName, plugins: DEFAULT_CREATE_BUNDLES, installedBundles: [] }, history: item }
 }
 
-async function handleApi(home: string, body: JsonObject, runtimePlugins: object[] = [], runtimeInventoryComplete = false): Promise<JsonObject> {
+async function handleApi(home: string, body: JsonObject, workspace: Workspace, runtimePlugins: object[] = [], runtimeInventoryComplete = false): Promise<JsonObject> {
   const action = body.action as Action
-  const workspace = await ensureWorkspace(home)
   if (body.action === 'setup-status' || body.action === 'setup-retry' || body.action === 'setup-apply' || body.action === 'update-check') {
     const service = await setupFor(home)
     if (body.action === 'setup-retry') await service.prepare()
@@ -709,21 +806,27 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
     return { status: 'ok', result: await service.status() }
   }
   if (action === 'profiles') {
+    await workspace.retryCleanup()
+    await clearInterruptedUploads(workspace.work).catch(() => console.warn('DSH Crate 无法检查中断的上传文件。'))
     const runtime = currentRuntime(home)
     const isOfficialRow = (row: object): boolean =>
       'name' in row && typeof row.name === 'string' && isOfficialPackage(row.name)
     const classifiedPlugins = runtimePlugins.map(row => ({ ...row, official: isOfficialRow(row) }))
-    return { status: 'ok', profiles: await listProfiles(home), runtimePlugins: classifiedPlugins, runtimeInventoryComplete, runtime, exportRequestVersion: 2 }
+    return { status: 'ok', profiles: await listProfiles(home), runtimePlugins: classifiedPlugins, runtimeInventoryComplete, runtime, exportRequestVersion: 2, streamUploadVersion: 1 }
   }
   if (action === 'create-profile') return createProfile(home, body, workspace)
-  if (action === 'history') return { status: 'ok', history: await readHistory(workspace.history) }
+  if (action === 'history') {
+    try { return { status: 'ok', history: await readHistory(workspace.history) } }
+    catch { throw Error('无法读取操作历史，请检查历史文件。 / Unable to read history. Check the history file.') }
+  }
 
   if (action === 'prepare-import-versions') {
-    const source = await savePack(workspace.work, 'choice-source', body.packBase64)
-    const id = randomUUID(), prefix = join(workspace.work, `import-choice-${id}`)
     if (!Array.isArray(body.choices) || body.choices.length < 1 || body.choices.length > 50) throw Error('Select 1–50 plugins')
+    await clearExpiredPlans(workspace.work)
+    const source = await savePack(workspace, 'choice-source', body.packBase64)
+    const id = randomUUID(), prefix = join(workspace.work, `import-choice-${id}`)
     const choicesFile = prefix + '.choices.json', prepared = prefix + '.dshcrate'
-    await writeFile(choicesFile, JSON.stringify(body.choices), { flag: 'wx', mode: 0o600 })
+    await workspace.temporary(choicesFile, JSON.stringify(body.choices))
     const profile = join(home, 'profiles', safeProfileName(currentRuntime(home).currentProfile || body.profileName, 'profileName'))
     const run = await runCore(home, ['choose-import-versions', source, '--profile', profile, '--choices-json', choicesFile, '--output', prepared, '--json'])
     const result = parseCore(run.stdout)
@@ -733,7 +836,7 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
   }
 
   if (action === 'inspect') {
-    const pack = await selectedPack(workspace.work, await savePack(workspace.work, 'inspect', body.packBase64), body)
+    const pack = await selectedPack(workspace.work, await savePack(workspace, 'inspect', body.packBase64), body)
     const adaptationArgs = ['--compatibility-policy', body.compatibilityPolicy === 'strict' ? 'strict' : 'compatible', ...(body.adaptHost === true ? ['--adapt-host'] : [])]
     const run = await runCore(home, ['inspect', pack, '--json', '--allow-network-reference-install', ...adaptationArgs, ...runtimeCoreArgs()])
     try {
@@ -793,39 +896,45 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
     const profile = join(home, 'profiles', profileName)
     const profileRelative = relative(join(home, 'profiles'), resolve(profile))
     if (!profileRelative || profileRelative.startsWith('..') || profileRelative.includes('\\')) throw new Error('profileName escaped DSH_HOME')
-    // Only remove our own expired flat snapshot files; never recurse.
-    for (const entry of await readdir(workspace.work, { withFileTypes: true })) {
-      if (!entry.isFile() || !/^export-plan-[0-9a-f-]{36}\\.(json(?:\\.used)?|dshcrate)$/.test(entry.name)) continue
-      const file = join(workspace.work, entry.name)
-      const info = await stat(file).catch(() => undefined)
-      if (info && Date.now() - info.mtimeMs > 20 * 60 * 1000) await rm(file, { force: true })
-    }
+    await clearExpiredPlans(workspace.work)
     const versioned = body.requestVersion === 2
     if (body.requestVersion !== undefined && !versioned) throw new Error('Unsupported export request version')
     if (!versioned && (body.plugins !== undefined || body.compression !== undefined)) throw new Error('Export selections require requestVersion 2')
-    const draft = { ...body }
+    if (body.keepWorkspacePaths !== undefined && (!versioned || typeof body.keepWorkspacePaths !== 'boolean')) throw new Error('Invalid workspace path selection')
+    // 明确绑定路径选择。更新前冻结的归档可能含有绝对路径，必须重新预览。
+    const draft: JsonObject = { ...body, keepWorkspacePaths: body.keepWorkspacePaths === true }
     delete draft.action; delete draft.planId; delete draft.confirmReferences
     const fingerprint = createHash('sha256').update(JSON.stringify(draft)).digest('hex')
     if (versioned && action === 'export') {
       if (typeof body.planId !== 'string' || !SAFE_OPERATION_ID.test(body.planId)) throw new Error('Preview this selection before exporting')
       const planPath = join(workspace.work, 'export-plan-' + body.planId + '.json')
-      const saved = JSON.parse(await readFile(planPath, 'utf8'))
+      // Windows 上并发 rename 不能保证只有一次成功。先独占，再读取预览，直到提交完成。
+      try {
+        await workspace.temporary(planPath + '.used', '')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw Error('导出预览正在使用。 / Export preview is already in use.')
+        throw error
+      }
+      const saved = JSON.parse(await readFile(planPath, 'utf8').catch(error => {
+        if (error.code === 'ENOENT') throw Error('预览已使用或过期，请重新预览。 / Export preview already used or expired; preview again.')
+        throw error
+      }))
       if (saved.fingerprint !== fingerprint || Date.now() > saved.expires) throw new Error('Export preview expired or selection changed; preview again')
       if (saved.references > 0 && body.confirmReferences !== true) throw new Error('Reference export confirmation is required')
       const frozen = join(workspace.work, 'export-plan-' + body.planId + '.dshcrate')
+      const original = await lstat(frozen, { bigint: true })
+      if (!original.isFile()) throw Error('Invalid frozen export')
       const bytes = await readFile(frozen)
       if (createHash('sha256').update(bytes).digest('hex') !== saved.sha256) throw new Error('Frozen export integrity mismatch')
-      const claim = planPath + '.used'
-      await rename(planPath, claim)
       const outputName = profileName + '-' + randomUUID() + '.dshcrate'
       try {
         await copyFile(frozen, join(workspace.exports, outputName))
+        await rm(planPath)
       } catch (error) {
         await rm(join(workspace.exports, outputName), { force: true })
-        await rename(claim, planPath)
         throw error
       }
-      await Promise.all([rm(claim, { force: true }), rm(frozen, { force: true })])
+      workspace.removeAfterCommit(frozen, original)
       const item = await record(workspace.history, { time: new Date().toISOString(), action, status: 'PASS', profile: profileName, pack: outputName })
       return { status: 'ok', command: action, result: { ...saved.result, status: 'exported' }, downloadName: outputName, history: item }
     }
@@ -833,6 +942,8 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
     const outputName = `${profileName}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.dshcrate`
     const args = ['export', '--profile', profile, '--output', (planId ? join(workspace.work, 'export-plan-' + planId + '.dshcrate') : join(workspace.exports, outputName)), '--json', ...runtimeCoreArgs()]
     if (action === 'export-plan') args.push('--plan-only')
+    // 旧版外置 Core 不识别新开关时，应停止导出，避免静默带出路径。
+    args.push(body.keepWorkspacePaths === true ? '--keep-workspace-paths' : '--no-keep-workspace-paths')
     if (body.modelProviders !== undefined) {
       if (!versioned || !Array.isArray(body.modelProviders) || body.modelProviders.length > 128) throw Error('Invalid model provider selection')
       for (const provider of body.modelProviders) {
@@ -856,23 +967,16 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
       if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error('requiredSecrets accepts environment variable names only; never supply Secret values')
       args.push('--required-secret', name)
     }
-    let pluginSelectionPath: string | undefined
     if (versioned) {
-      pluginSelectionPath = join(workspace.work, 'plugins-' + randomUUID() + '.json')
-      await writeFile(pluginSelectionPath, JSON.stringify(body.plugins), { encoding: 'utf8', flag: 'wx' })
+      const pluginSelectionPath = await workspace.temporary(join(workspace.work, 'plugins-' + randomUUID() + '.json'), JSON.stringify(body.plugins))
       args.push('--plugin-selection-json', pluginSelectionPath)
     }
-    let selectionPath: string | undefined
     if (body.dataSelection !== undefined) {
       if (!Array.isArray(body.dataSelection)) throw new Error('dataSelection must be an array')
-      selectionPath = join(workspace.work, 'selection-' + randomUUID() + '.json')
-      await writeFile(selectionPath, JSON.stringify(body.dataSelection), { encoding: 'utf8', flag: 'wx' })
+      const selectionPath = await workspace.temporary(join(workspace.work, 'selection-' + randomUUID() + '.json'), JSON.stringify(body.dataSelection))
       args.push('--data-selection-json', selectionPath)
     }
-    const run = await runCore(home, args).finally(async () => {
-      if (selectionPath) await rm(selectionPath, { force: true })
-      if (pluginSelectionPath) await rm(pluginSelectionPath, { force: true })
-    })
+    const run = await runCore(home, args)
     let result: unknown
     try { result = parseCore(run.stdout) } catch { result = undefined }
     if (action === 'export-plan') {
@@ -905,7 +1009,7 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
   }
   if (action === 'import') {
     if (typeof body.targetProfile === 'string' && openedProfiles(home).includes(body.targetProfile)) throw Error('Close the opened environment before importing into it.')
-    const pack = await selectedPack(workspace.work, await savePack(workspace.work, 'import', body.packBase64), { ...body, choiceMode: undefined })
+    const pack = await selectedPack(workspace.work, await savePack(workspace, 'import', body.packBase64), { ...body, choiceMode: undefined })
     const args = ['import', pack, '--dsh-home', home, '--json', '--compatibility-policy', body.compatibilityPolicy === 'strict' ? 'strict' : 'compatible', ...runtimeCoreArgs()]
     if (body.adaptHost === true) args.push('--adapt-host')
     if (body.incremental === 'add' || body.incremental === 'update') {
@@ -920,15 +1024,29 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
       if (process.env.DSH_CRATE_DESKTOP_MAINTENANCE !== '1' || body.confirmMaintenance !== true || body.planOnly === true) throw Error('运行中的环境需要确认停机、快照和导入；请使用支持维护功能的桌面补丁。')
       const command = await bundledRuntimeCommand()
       if (!command) throw Error('停机维护需要随包提供的 Core 运行器')
-      const id = randomUUID(), jobRoot = join(home, '.dsh-pack/maintenance', id)
-      await mkdir(jobRoot, { recursive: true })
-      const packageRoot = dirname(dirname(fileURLToPath(import.meta.url))), runner = join(jobRoot, 'runner')
-      await copyPackage(packageRoot, runner)
-      const prepared = JSON.parse((await spawnCore(home, command, args, true)).stdout)
-      const env: Record<string, string> = {}
-      for (const [key, value] of Object.entries(prepared.env)) if (typeof value === 'string' && key !== 'DSH_PACK_ACTIVE_PROFILE') env[key] = value.split(packageRoot).join(runner).split(JSON.stringify(packageRoot).slice(1, -1)).join(JSON.stringify(runner).slice(1, -1))
-      const job = { id, home, target: body.targetProfile, args, env, command: join(runner, 'runtime/python/python.exe') }
-      await writeFile(join(jobRoot, 'job.json'), JSON.stringify(job), { flag: 'wx', mode: 0o600 })
+      const id = randomUUID(), jobs = join(workspace.root, 'maintenance'), jobRoot = join(jobs, id)
+      if (!(await lstat(workspace.root)).isDirectory()) throw Error('Invalid maintenance root')
+      await mkdir(jobs, { recursive: true })
+      if (!(await lstat(jobs)).isDirectory()) throw Error('Invalid maintenance directory')
+      await mkdir(jobRoot, { mode: 0o700 })
+      try {
+        // 桌面停机后由独立进程执行任务，输入不能依赖本次 HTTP 请求的临时文件。
+        const input = join(jobRoot, 'input.dshcrate')
+        await copyFile(pack, input)
+        args[1] = input
+        const packageRoot = dirname(dirname(fileURLToPath(import.meta.url))), runner = join(jobRoot, 'runner')
+        await copyPackage(packageRoot, runner)
+        const prepared = JSON.parse((await spawnCore(home, command, args, true)).stdout)
+        const env: Record<string, string> = {}
+        for (const [key, value] of Object.entries(prepared.env)) if (typeof value === 'string' && key !== 'DSH_PACK_ACTIVE_PROFILE') env[key] = value.split(packageRoot).join(runner).split(JSON.stringify(packageRoot).slice(1, -1)).join(JSON.stringify(runner).slice(1, -1))
+        const job = { id, home, target: body.targetProfile, args, env, command: join(runner, 'runtime/python/python.exe') }
+        await writeFile(join(jobRoot, 'job.json'), JSON.stringify(job), { flag: 'wx', mode: 0o600 })
+      } catch (error) {
+        // 仅回收本次独占创建且尚未交给桌面的目录。发出请求后即使超时也可能已排队。
+        await rm(jobRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 })
+          .catch(() => console.warn('DSH Crate 无法移除未派发的维护任务。'))
+        throw error
+      }
       const result = await desktopControl({ action: 'maintenance', jobId: id, confirm: true })
       return { status: 'ok', result }
     }
@@ -947,7 +1065,13 @@ async function handleApi(home: string, body: JsonObject, runtimePlugins: object[
     const profileName = plan !== null && typeof plan === 'object' && !Array.isArray(plan) && typeof (plan as JsonObject).profileName === 'string'
       ? (plan as JsonObject).profileName as string
       : undefined
-    const item = await record(workspace.history, { time: new Date().toISOString(), action, status: 'PASS', ...(profileName ? { profile: profileName } : {}) })
+    // 跳过部分插件时 Core 也会正常退出。历史只记录导入结果，不保存插件诊断内容。
+    const partial = prepared.completionStatus === 'DEGRADED' ||
+      (Array.isArray(prepared.skippedPlugins) && prepared.skippedPlugins.length > 0)
+    const item = await record(workspace.history, {
+      time: new Date().toISOString(), action, status: partial ? 'DEGRADED' : 'PASS',
+      ...(profileName ? { profile: profileName } : {}),
+    })
     let profileRow: JsonObject | undefined
     if (profileName !== undefined) {
       try {
@@ -1130,24 +1254,35 @@ async function handleDownload(home: string, req: IncomingMessage, res: ServerRes
     return
   }
   const name = new URL(req.url ?? DOWNLOAD_PATH, 'http://dsh.local').searchParams.get('name')
-  const safe = safeName(name, 'download name')
+  if (!name) throw Error('Missing download name')
+  const disposition = downloadDisposition(name)
   const root = resolve(join(home, '.dsh-pack', 'exports'))
-  const path = resolve(join(root, safe))
+  const path = resolve(join(root, name))
   if (dirname(path) !== root) throw new Error('download path escaped export directory')
-  const info = await stat(path)
-  res.writeHead(200, {
-    'content-type': 'application/octet-stream',
-    'content-length': info.size,
-    'content-disposition': `attachment; filename="${safe}"`,
-  })
-  if (req.method === 'HEAD') { res.end(); return }
-  createReadStream(path).pipe(res)
+  if (!(await lstat(path)).isFile()) throw Error('Expected an export file')
+  // Windows 独占锁允许 stat，但拒绝打开。预检和实际传输都要先验证可读性。
+  const file = await open(path, 'r')
+  try {
+    const info = await file.stat()
+    if (!info.isFile()) throw Error('Expected an export file')
+    if (res.destroyed || res.writableEnded) return
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': info.size,
+      'content-disposition': disposition,
+    })
+    if (req.method === 'HEAD') { res.end(); return }
+    await pipeline(file.createReadStream(), res)
+  } finally {
+    await file.close()
+  }
 }
 
 /** Register the host bridge. The Core executable is intentionally external. */
 export const inject = ['webServer', 'connection']
 
 export function apply(ctx: Context, config: WindowsTerminalConfig = {}): void {
+  const deferred: TemporaryFiles = new Map()
   installOpenCodeGoCompatibility(ctx as unknown as HeaderHookContext)
   const home = resolveHome()
   void setupFor(home).catch(() => { /* Optional preparation must not block the Core bridge. */ })
@@ -1170,7 +1305,12 @@ export function apply(ctx: Context, config: WindowsTerminalConfig = {}): void {
         if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
         try {
           const inventory = readRuntimeInventory(ctx)
-          const result = await handleApi(home, await readRequest(req), inventory.rows, inventory.complete)
+          const workspace = await ensureWorkspace(home, deferred)
+          let result: JsonObject
+          try {
+            const body = await readBody(req, workspace)
+            result = await handleApi(home, body, workspace, inventory.rows, inventory.complete)
+          } finally { await workspace.cleanup() }
           json(res, 200, result)
         } catch (error) {
           json(res, 400, { status: 'failed', error: { message: failMessage(error) } })
@@ -1182,7 +1322,15 @@ export function apply(ctx: Context, config: WindowsTerminalConfig = {}): void {
       path: DOWNLOAD_PATH,
       handler: (req, res) => {
         if (rejectRequest(connection, req, res)) return
-        void handleDownload(home, req, res).catch(error => json(res, 404, { status: 'failed', error: { message: failMessage(error) } }))
+        void handleDownload(home, req, res).catch(error => {
+          if (res.destroyed || res.writableEnded) return
+          if (res.headersSent) { res.destroy(); return }
+          if (req.method === 'HEAD') { res.writeHead(404); res.end(); return }
+          const message = error instanceof Error && 'code' in error
+            ? '归档不可用，请确认文件存在且未被占用后重试。 / Check that the archive exists and is not in use, then retry.'
+            : failMessage(error)
+          json(res, 404, { status: 'failed', error: { message } })
+        })
       },
     })
     return () => { disposeApi(); disposeDownload(); closeOpenedProfiles(home) }
