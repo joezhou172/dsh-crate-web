@@ -9,8 +9,8 @@ export interface ExportChoice {
 export interface CatalogPlugin { name: string; version: string; active: boolean; official: boolean }
 type Json = Record<string, unknown>
 
-export function ExportSelection({ rows, catalog, onChange, query, onError, disabled, t }: {
-  rows: ExportChoice[]; catalog: CatalogPlugin[]; onChange: (rows: ExportChoice[]) => void
+export function ExportSelection({ active, rows, catalog, onChange, query, onError, disabled, t }: {
+  active: boolean; rows: ExportChoice[]; catalog: CatalogPlugin[]; onChange: (rows: ExportChoice[]) => void
   query: (name: string) => Promise<Json>; onError: (value: unknown) => void; disabled: boolean; t: T
 }) {
   const [name, setName] = useState('')
@@ -21,10 +21,28 @@ export function ExportSelection({ rows, catalog, onChange, query, onError, disab
   const [loading, setLoading] = useState(false)
   const [filters, setFilters] = useState({ ...emptyPluginFilter })
   const generation = useRef(0)
-  useEffect(() => () => { generation.current += 1 }, [])
+  const opener = useRef<HTMLButtonElement | null>(null)
+  const nameInput = useRef<HTMLInputElement>(null)
+  // 返回导出页只隐藏子页。让上次查询失效，避免迟到的响应打开不可见的模态框。
+  useEffect(() => {
+    if (!active) {
+      opener.current = null
+      setLoading(false)
+      setTarget(undefined)
+    }
+    return () => { generation.current += 1 }
+  }, [active])
+  useEffect(() => {
+    if (!active || target || !opener.current) return
+    const trigger = opener.current
+    opener.current = null
+    // 加入新包后输入已清空，原按钮会禁用，回到相邻的输入框。
+    const control = trigger.isConnected && !trigger.disabled ? trigger : nameInput.current
+    control?.focus({ preventScroll: true })
+  }, [active, target])
   const edit = (item: ExportChoice, patch: Partial<ExportChoice>) => onChange(rows.map(row => row.name === item.name ? { ...row, ...patch } : row))
-  const load = async (packageName: string) => {
-    if (!packageName.trim() || loading) return
+  const load = async (packageName: string, trigger: HTMLButtonElement) => {
+    if (!active || !packageName.trim() || loading) return
     const id = ++generation.current
     setLoading(true)
     try {
@@ -34,12 +52,20 @@ export function ExportSelection({ rows, catalog, onChange, query, onError, disab
       const result = value.result as Json
       if (!result || !Array.isArray(result.versions)) throw new Error(t('catalogUnavailable'))
       setVersions(result.versions.filter((v): v is string => typeof v === 'string').reverse())
+      opener.current = trigger
       setTarget(packageName.trim()); setVersion(''); setFilter('')
     } catch (error) { if (id === generation.current) onError({ status: 'failed', message: String(error) }) }
     finally { if (id === generation.current) setLoading(false) }
   }
+  const visibleVersions = versions.filter(v => v.includes(filter))
+  const canAddVersion = !disabled && !!version && visibleVersions.includes(version)
+  const changeFilter = (next: string) => {
+    setFilter(next)
+    // 选项消失时浏览器会显示占位项，必须同时清掉旧值，避免误选隐藏版本。
+    setVersion(current => current.includes(next) ? current : '')
+  }
   const addVersion = () => {
-    if (!target || !version) return
+    if (!target || !canAddVersion) return
     const existing = rows.find(row => row.name === target)
     if (existing) edit(existing, { included: true, selection: { kind: 'registry', version } })
     else onChange([...rows, { name: target, included: true, selection: { kind: 'registry', version }, artifactMode: 'embedded', activateOnImport: false }])
@@ -51,7 +77,7 @@ export function ExportSelection({ rows, catalog, onChange, query, onError, disab
     return <div className="dsh-crate-choice" key={item.name}>
       <label className="dsh-crate-choice-name"><input type="checkbox" aria-label={item.name} checked={item.included} disabled={disabled || host} onChange={e => edit(item, { included: e.target.checked })} /> <span className="dsh-crate-plugin-copy"><strong>{item.name}</strong><span className="dsh-crate-muted">{item.selection.kind === 'installed' ? t('installedContent') + ' · ' + installed?.version : item.selection.version + ' · ' + t('statusUntested')}</span></span></label>
       <div className="dsh-crate-choice-controls">
-        {!host ? <button className="dsh-crate-secondary dsh-crate-text-button" disabled={disabled || loading} type="button" onClick={() => void load(item.name)}>{t('chooseVersion')}</button> : null}
+        {!host ? <button className="dsh-crate-secondary dsh-crate-text-button" disabled={disabled || loading} type="button" onClick={event => void load(item.name, event.currentTarget)}>{t('chooseVersion')}</button> : null}
 
         <select className="dsh-crate-select" aria-label={item.name + ' ' + t('artifactMode')} disabled={disabled || !item.included} value={item.artifactMode} onChange={e => edit(item, { artifactMode: e.target.value })}>
           <option value="embedded">{t('embedded')}</option><option value="reference-only">{t('referenceOnly')}</option>
@@ -65,21 +91,21 @@ export function ExportSelection({ rows, catalog, onChange, query, onError, disab
     <strong>{rows.filter(r => r.included).length}/{rows.length} · {t('selectedForExport')}</strong>
     <p className="dsh-crate-muted">{t('exportOnlyHint')}</p>
     <PluginFilters value={filters} onChange={setFilters} count={visible.length} total={rows.length} t={t} />
-    <div className="dsh-crate-choice-controls"><input className="dsh-crate-file" aria-label={t('packageName')} placeholder={t('packageName')} value={name} disabled={disabled || loading} onChange={e => setName(e.target.value)} />
-      <button className="dsh-crate-secondary" type="button" disabled={disabled || loading || !name.trim()} onClick={() => void load(name)}>{loading ? t('working') : t('addToExport')}</button></div>
+    <div className="dsh-crate-choice-controls"><input ref={nameInput} className="dsh-crate-file" aria-label={t('packageName')} placeholder={t('packageName')} value={name} disabled={disabled || loading} onChange={e => setName(e.target.value)} />
+      <button className="dsh-crate-secondary" type="button" disabled={disabled || loading || !name.trim()} onClick={event => void load(name, event.currentTarget)}>{loading ? t('working') : t('addToExport')}</button></div>
     {visible.filter(r => !catalog.find(p => p.name === r.name)?.official).map(rowView)}
     {visible.some(r => catalog.find(p => p.name === r.name)?.official) ? <details key={JSON.stringify(filters)} open={hasPluginFilter(filters) || undefined}><summary>{t('officialPlugins')} · {visible.filter(r => catalog.find(p => p.name === r.name)?.official).length}</summary>
       {visible.filter(r => catalog.find(p => p.name === r.name)?.official).map(rowView)}
     </details> : null}
-    {target ? <VersionDialog title={t('chooseVersion')} onClose={() => setTarget(undefined)}>
+    {active && target ? <VersionDialog title={t('chooseVersion')} onClose={() => setTarget(undefined)}>
       {catalog.some(item => item.name === target) ? <button className="dsh-crate-secondary" type="button" disabled={disabled} onClick={() => { const item = rows.find(row => row.name === target); if (item) edit(item, { selection: { kind: 'installed' } }); setTarget(undefined) }}>{t('installedContent')}</button> : null}
       <strong>{target}</strong><span className="dsh-crate-muted">{t('versionUntested')}</span>
-      <input className="dsh-crate-file" aria-label={t('filterVersions')} placeholder={t('filterVersions')} value={filter} onChange={e => setFilter(e.target.value)} />
+      <input className="dsh-crate-file" aria-label={t('filterVersions')} placeholder={t('filterVersions')} value={filter} onChange={e => changeFilter(e.target.value)} />
       <select className="dsh-crate-select" aria-label={t('publishedVersion')} value={version} onChange={e => setVersion(e.target.value)}>
-        <option value="">{t('chooseVersion')}</option>{versions.filter(v => v.includes(filter)).map(v => <option key={v} value={v}>{v}{v.includes('-') ? ' · ' + t('prerelease') : ''}</option>)}
+        <option value="">{t('chooseVersion')}</option>{visibleVersions.map(v => <option key={v} value={v}>{v}{v.includes('-') ? ' · ' + t('prerelease') : ''}</option>)}
       </select>
       <div className="dsh-crate-choice-controls"><button className="dsh-crate-secondary" type="button" onClick={() => setTarget(undefined)}>{t('cancel')}</button>
-      <button className="dsh-crate-button" type="button" disabled={!version || disabled} onClick={addVersion}>{t('addToExport')}</button></div>
+      <button className="dsh-crate-button" type="button" disabled={!canAddVersion} onClick={addVersion}>{t('addToExport')}</button></div>
     </VersionDialog> : null}
   </section>
 }
@@ -103,13 +129,12 @@ export function ReferenceConfirmation({ rows, evidence, t, onCancel, onConfirm }
 function VersionDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
-    const previous = document.activeElement
     dialog.current?.showModal()
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); onClose() }
     }
     document.addEventListener('keydown', escape, true)
-    return () => { document.removeEventListener('keydown', escape, true); if (previous instanceof HTMLElement) previous.focus({ preventScroll: true }) }
+    return () => document.removeEventListener('keydown', escape, true)
   }, [])
   return <dialog ref={dialog} className="dsh-crate-report-dialog" aria-label={title} onCancel={e => { e.preventDefault(); onClose() }}><h3>{title}</h3>{children}</dialog>
 }

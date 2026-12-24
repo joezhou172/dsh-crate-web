@@ -1,3 +1,5 @@
+import { packUpload } from '../pack-request.ts'
+
 export class CrateRequestError extends Error {
   constructor(diagnostic) { super(JSON.stringify(diagnostic, null, 2)); this.name = 'CrateRequestError'; this.diagnostic = diagnostic; }
 }
@@ -17,7 +19,9 @@ export async function crateRequest(action, body = {}, fetcher = globalThis.fetch
     message: writeRequested ? 'Import result is unknown. Check the maintenance result and target environment before any further import.' : `Request ${action} failed; previously confirmed import results remain unchanged.`,
     messageZh: writeRequested ? '未取得有效导入结果；请检查维护结果和目标环境，不要重复导入。' : `请求 ${action} 失败；不改变已经确认的导入结果。`,
   }); };
-  try { response = await fetcher('/dsh-crate/api', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, action }) }); }
+  const payload = 'packFile' in body ? packUpload(action, body) : JSON.stringify({ ...body, action });
+  const contentType = typeof payload === 'string' ? 'application/json' : payload.type;
+  try { response = await fetcher('/dsh-crate/api', { method: 'POST', headers: { 'content-type': contentType }, body: payload }); }
   catch { fail('transport', 'REQUEST_TRANSPORT_FAILED'); }
   let text;
   try { text = await response.text(); } catch { fail('response-read', 'RESPONSE_READ_FAILED'); }
@@ -54,6 +58,24 @@ export function requireProfilesResponse(value) {
     message: 'Environment refresh failed. The previously displayed environment list is retained.',
     messageZh: '环境刷新失败，保留此前显示的环境列表。',
   });
+}
+// 每个设置页独立排序。只丢弃已被更新结果取代的列表，避免慢速轮询一直收不到数据。
+export function createProfileReader(request) {
+  let started = 0, settled = 0;
+  return async () => {
+    const id = ++started;
+    try {
+      const value = requireProfilesResponse(await request('profiles'));
+      if (id < settled) return;
+      settled = id;
+      return value;
+    } catch (error) {
+      // 只忽略比已知结果更早的错误。新的查询仍在等待时，当前失败需要正常上报。
+      if (id < settled) return;
+      settled = id;
+      throw error;
+    }
+  };
 }
 export function followUpFailure(error, stage = 'post-import-refresh') {
   return { status: 'DEGRADED', scope: 'post-import', stage,

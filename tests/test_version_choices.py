@@ -48,6 +48,30 @@ class VersionChoicesTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), self.before)
         self.assertEqual(snapshot(self.profile), self.files)
 
+    def test_legacy_replacement_with_multiple_patches(self):
+        data = read(self.source)
+        for key in ('exportMode', 'dataInventory', 'completeness', 'integrity', 'transport'):
+            data.manifest.pop(key, None)
+        data.manifest.update(schemaVersion=1, format='dshpack')
+        data.plugins_lock['plugins'][0]['bundle'] = {'enabled': True, 'order': 0, 'patch': 'old.yml'}
+        create(data, self.source)
+        original = self.source.read_bytes()
+        folder = self.root / 'download'
+        folder.mkdir()
+        manifest = {'name': 'fixture-plugin', 'version': '1.1.0', 'dsh': {'bundle': {'patch': ['a.yml', 'b.yml']}}}
+        (folder / 'package.json').write_text(json.dumps(manifest))
+        for filename in ('a.yml', 'b.yml'):
+            (folder / filename).write_bytes(b'[]\n')
+        result = manifest, artifact(folder), 'sha512-fixture', 'https://registry.npmjs.org/fixture.tgz'
+        with patch('dsh_pack.version_choices.fetch', return_value=result):
+            self.choose()
+        chosen = read(self.output)
+        self.assertEqual(chosen.plugins_lock['schemaVersion'], 2)
+        self.assertEqual(chosen.manifest['schemaVersion'], 4)
+        self.assertEqual(chosen.manifest['completeness']['embedded'], ['fixture-plugin'])
+        self.assertEqual(read_audit(chosen)['choices'][0]['to'], '1.1.0')
+        self.assertEqual(self.source.read_bytes(), original)
+
     def test_bad_choices_never_download(self):
         for overrides in [{'version': '0.9.0'}, {'name': '../bad'}, {'version': 'latest'}, {'name': 'absent'}, {'action': 'auto'}]:
             with self.subTest(overrides=overrides), patch('dsh_pack.version_choices.fetch') as download:

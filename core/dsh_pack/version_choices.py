@@ -3,7 +3,7 @@ import copy
 import json
 from pathlib import Path
 from .errors import PackImportError
-from .pack import read, create, sha256_bytes
+from .pack import read, create, prepare_bundle_schema, sha256_bytes
 from .registry import fetch, package_name, exact_version
 from .bundle import check_bundle_artifact
 from .partial_import import prune_plugins, merge_command, package_manifest, required_dependencies
@@ -137,9 +137,7 @@ def prepare(source, output, choices, profile, npm_command=None):
         completeness['embedded'] = [r['name'] for r in result.plugins_lock['plugins'] if r['artifact']['mode'] == 'embedded']
         completeness['referenceOnly'] = [r['name'] for r in result.plugins_lock['plugins'] if r['artifact']['mode'] == 'reference-only']
         completeness['offlineRestorable'] = 'NO' if completeness['referenceOnly'] else 'UNPROVEN'
-    if any(isinstance(r['bundle'].get('patch'), list) for r in result.plugins_lock['plugins']):
-        result.plugins_lock['schemaVersion'] = 2
-        result.manifest['schemaVersion'] = max(3, result.manifest['schemaVersion'])
+    prepare_bundle_schema(result)
     record = {'sourceSha256': sha256_bytes(Path(source).read_bytes()), 'choices': audit, 'runtimeVerification': 'UNTESTED'}
     result.profile_files[AUDIT] = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
     create(result, output, compression='fast')

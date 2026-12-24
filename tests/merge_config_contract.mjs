@@ -23,6 +23,26 @@ assert.notEqual(merge('a: 1\na: 2\n', 'b: 2\n').status, 0)
 assert.equal(merge('a: !!js process.exit(99)\n', 'b: null\n').status, 0)
 console.log(JSON.stringify({ yamlModes: 'PASS', duplicateIds: 'PASS', aliasesBlocked: 'PASS', duplicateKeys: 'PASS', inertJsTag: 'PASS' }))
 
+for (const mode of ['add', 'update']) {
+  const multiline = '# 项目注释\r\n- id: one\r\n  value: 1\r\n  keep: true\r\n'
+  for (const original of [multiline, multiline.trimEnd(), multiline.replaceAll('\r\n', '\n'), '- {id: one, value: 1}\r\n']) {
+    const result = merge(original, '[]\n', mode)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(JSON.parse(result.stdout).content, original, mode + ' 无实质变更应保留文件字节')
+  }
+  const changed = merge(multiline, after, mode)
+  assert.equal(changed.status, 0, changed.stderr)
+  const content = JSON.parse(changed.stdout).content
+  assert.match(content, /id: two/)
+  assert.match(content, new RegExp(`value: ${mode === 'add' ? 1 : 2}`))
+  assert.match(content, /\r\n/)
+  assert.doesNotMatch(content, /(^|[^\r])\n|\r\r\n/)
+  const second = merge(content, after, mode)
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(JSON.parse(second.stdout).content, content)
+}
+console.log(JSON.stringify({ unchangedYamlBytes: 'PASS', crlfMerge: 'PASS', repeatedMerge: 'PASS' }))
+
 const excluded = spawnSync(process.execPath, [join(import.meta.dirname, '../merge-config.mjs'), runtime], {
   env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', input: JSON.stringify({
     operation: 'exclude-plugins', names: ['bad-plugin'],

@@ -1,9 +1,69 @@
 // Installed only into an explicitly approved, hash-checked Desktop copy.
-import { existsSync, lstatSync, realpathSync, mkdirSync, readFileSync, writeFileSync, renameSync, cpSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync, mkdirSync, readFileSync, openSync, fstatSync, writeFileSync, closeSync, renameSync, unlinkSync, cpSync, readdirSync } from 'node:fs'
 import { join, resolve, relative, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DesktopInstances } from './desktop-instances.mjs'
 import { DesktopMaintenance } from './desktop-maintenance.mjs'
+
+// 桌面启动必须同步选择环境。只重试读取和改名，不重复复制、生成状态或启动宿主。
+function withWindowsRetry(operation, retry = true) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return operation(attempt)
+    } catch (error) {
+      if (!retry || process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt === 4) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt)
+    }
+  }
+}
+
+const entry = path => lstatSync(path, { bigint: true, throwIfNoEntry: false })
+const sameEntry = (a, b) => a?.dev === b?.dev && a?.ino === b?.ino
+function moveProfileDirectory(source, destination) {
+  const before = entry(source)
+  if (!before?.isDirectory() || before.isSymbolicLink()) throw Error('Expected an ordinary Desktop profile directory')
+  withWindowsRetry(attempt => {
+    if (entry(destination)) throw Error('Desktop move destination already exists')
+    if (attempt && !sameEntry(before, entry(source))) throw Error('Desktop profile changed during move')
+    renameSync(source, destination)
+  })
+}
+
+// 状态写入与目录恢复可能分别成功。证据只属于本次事务和被移回的那个目录。
+function recoveryMarker(paths, directory) {
+  const stat = entry(directory)
+  if (!stat?.isDirectory() || stat.isSymbolicLink() || !stat.ino) return
+  return join(paths.dir, `restored-${stat.dev}-${stat.ino}-${stat.birthtimeNs}`)
+}
+
+function saveDesktopState(manager, file, state, retry = true) {
+  for (const path of [manager.home, join(manager.home, '.dsh-pack'), manager.root]) {
+    if (entry(path)?.isSymbolicLink()) throw Error('Linked desktop settings directories are not supported')
+  }
+  mkdirSync(manager.root, { recursive: true })
+  const before = entry(file)
+  if (before && !before.isFile()) throw Error('Expected an ordinary Desktop settings file')
+  const temp = join(manager.root, `${randomUUID()}.tmp`)
+  const fd = openSync(temp, 'wx', 0o600)
+  let written
+  try {
+    try {
+      written = fstatSync(fd, { bigint: true })
+      writeFileSync(fd, JSON.stringify(state, null, 2))
+    } finally {
+      closeSync(fd)
+    }
+    withWindowsRetry(() => {
+      const current = entry(file)
+      if (!sameEntry(written, entry(temp)) || !sameEntry(before, current)
+        || before?.size !== current?.size || before?.mtimeNs !== current?.mtimeNs) throw Error('Desktop settings changed during save')
+      renameSync(temp, file)
+    }, retry)
+  } catch (error) {
+    try { if (written && sameEntry(written, entry(temp))) unlinkSync(temp) } catch { /* 保留最初的写入错误。 */ }
+    throw error
+  }
+}
 
 export function safeName(name) {
   return typeof name === 'string' && name.length > 0 && name === name.trim() && !/[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) && !/[. ]$/.test(name) && !['.', '..', 'node_modules'].includes(name.toLowerCase()) && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name)
@@ -17,19 +77,18 @@ export class DesktopProfiles {
     this.selected = undefined
   }
   read() {
-    if (!existsSync(this.file)) return { schemaVersion: 1, defaultProfile: 'desktop' }
-    const state = JSON.parse(readFileSync(this.file, 'utf8'))
-    if (state.schemaVersion !== 1 || !safeName(state.defaultProfile)) throw Error('Invalid desktop launch settings')
+    let content
+    try { content = withWindowsRetry(() => readFileSync(this.file, 'utf8')) }
+    catch (error) {
+      if (error.code === 'ENOENT') return { schemaVersion: 1, defaultProfile: 'desktop' }
+      throw error
+    }
+    const state = JSON.parse(content)
+    if (state?.schemaVersion !== 1 || !safeName(state.defaultProfile)) throw new SyntaxError('Invalid desktop launch settings')
     return state
   }
   write(state) {
-    for (const path of [this.home, join(this.home, '.dsh-pack'), this.root]) {
-      if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw Error('Linked desktop settings directories are not supported')
-    }
-    mkdirSync(this.root, { recursive: true })
-    const temp = join(this.root, `${randomUUID()}.tmp`)
-    writeFileSync(temp, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 })
-    renameSync(temp, this.file)
+    saveDesktopState(this, this.file, state)
   }
   profile(name) {
     if (!safeName(name)) throw Error('Invalid environment name')
@@ -72,35 +131,51 @@ export class DesktopProfiles {
   restore(state, message) {
     const op = state.pending
     let restored = false
+    let marker
     if (op?.action === 'replace') {
       const paths = this.transactionPaths(op)
-      if (existsSync(paths.backup)) {
-        if (existsSync(paths.desktop)) renameSync(paths.desktop, paths.failed)
-        renameSync(paths.backup, paths.desktop)
+      if (entry(paths.backup)) {
+        marker = recoveryMarker(paths, paths.backup)
+        if (existsSync(paths.desktop)) moveProfileDirectory(paths.desktop, paths.failed)
+        moveProfileDirectory(paths.backup, paths.desktop)
         restored = true
+      } else if (op.phase !== 'scheduled') {
+        const previous = recoveryMarker(paths, paths.desktop)
+        restored = !!previous && entry(previous)?.isFile() === true
       }
     }
     state.lastResult = { status: 'failed', operationId: op?.id, message, restored, target: op?.target }
     if (op?.defaultProbe) state.defaultProfile = 'desktop'
     delete state.pending
-    this.write(state)
+    try { this.write(state) }
+    catch (error) {
+      // 原目录已经移回，状态文件仍被占用。下次启动核对身份，不重复移动或误报同名目录。
+      if (marker) {
+        try { writeFileSync(marker, '', { flag: 'wx', mode: 0o600 }) } catch { /* 未能留下证据时不推断恢复成功。 */ }
+      }
+      throw error
+    }
+  }
+  readForStartup() {
+    try { return this.read() }
+    catch (error) {
+      // 仅为内容损坏的文件留档。读取受阻时保留原件，不能把默认环境重置为 desktop。
+      if (!(error instanceof SyntaxError)) throw error
+      renameSync(this.file, `${this.file}.invalid-${randomUUID()}`)
+      const state = { schemaVersion: 1, defaultProfile: 'desktop', lastResult: { status: 'failed', message: 'Invalid desktop launch settings', restored: false } }
+      this.write(state)
+      return state
+    }
   }
   select() {
     if (this.selected) return this.selected
-    let state
-    try { state = this.read() }
-    catch (error) {
-      // Preserve malformed settings for diagnosis instead of silently overwriting.
-      if (existsSync(this.file)) renameSync(this.file, `${this.file}.invalid-${randomUUID()}`)
-      state = { schemaVersion: 1, defaultProfile: 'desktop', lastResult: { status: 'failed', message: String(error), restored: false } }
-      this.write(state)
-    }
+    const state = this.readForStartup()
     let target = state.recoveryProfile || state.defaultProfile
     if (state.recoveryProfile) { delete state.recoveryProfile; this.write(state) }
     const op = state.pending
     if (op) {
       if (op.phase !== 'scheduled') {
-        this.restore(state, 'Previous startup did not finish; restored the previous environment')
+        this.restore(state, 'Previous startup did not finish')
         target = op.previous
       } else {
         try {
@@ -114,9 +189,9 @@ export class DesktopProfiles {
             mkdirSync(paths.dir, { recursive: true })
             cpSync(this.profile(op.target).path, paths.stage, { recursive: true, errorOnExist: true, force: false })
             op.phase = 'prepared'; this.write(state)
-            renameSync(paths.desktop, paths.backup)
+            moveProfileDirectory(paths.desktop, paths.backup)
             op.phase = 'snapshot'; this.write(state)
-            renameSync(paths.stage, paths.desktop)
+            moveProfileDirectory(paths.stage, paths.desktop)
           }
           target = op.action === 'replace' ? 'desktop' : op.target
           op.phase = 'booting'; this.write(state)
@@ -148,7 +223,10 @@ export class DesktopProfiles {
     const state = this.read(), op = state.pending
     if (!op || op.phase !== 'booting') return
     if (op.makeDefault) state.defaultProfile = this.selected
-    state.lastResult = { status: 'ready', operationId: op.id, profileName: this.selected, snapshot: op.action === 'replace' ? this.transactionPaths(op).backup : undefined }
+    // 冷启动的默认环境探测不应覆盖同一环境的维护结果和降级提示。
+    if (!op.defaultProbe || state.lastResult?.stage !== 'maintenance' || state.lastResult.profileName !== this.selected) {
+      state.lastResult = { status: 'ready', operationId: op.id, profileName: this.selected, snapshot: op.action === 'replace' ? this.transactionPaths(op).backup : undefined }
+    }
     delete state.pending
     this.write(state)
   }
@@ -156,7 +234,12 @@ export class DesktopProfiles {
 
 let manager, lifecycle, instances, maintenance, instanceError, clientReady = false, ready = false, busy = false, watchdog
 export function desktopSelection(home) {
-  if (!manager) { manager = new DesktopProfiles(home); new DesktopMaintenance(manager).startup() }
+  if (!manager) {
+    const next = new DesktopProfiles(home)
+    next.readForStartup()
+    new DesktopMaintenance(next).startup()
+    manager = next
+  }
   return manager.select()
 }
 export function restoreDesktopWindow(window, displays) {
@@ -169,16 +252,14 @@ export function restoreDesktopWindow(window, displays) {
     if (state.maximized) window.maximize()
     if (state.fullscreen) window.setFullScreen(true)
   } catch { /* First launch, damaged state, or disconnected display: use official defaults. */ }
-  const save = () => {
+  const save = event => {
     if (window.isDestroyed() || window.isMinimized()) return
     try {
-      manager.write(manager.read()) // Also validate the settings directory before writing.
-      const temp = file + '.' + randomUUID()
-      writeFileSync(temp, JSON.stringify({ bounds: window.getNormalBounds(), maximized: window.isMaximized(), fullscreen: window.isFullScreen() }), { flag: 'wx', mode: 0o600 })
-      renameSync(temp, file)
+      // 移动窗口时不改写启动状态，也不让连续事件阻塞界面。关闭时再做有限重试。
+      saveDesktopState(manager, file, { bounds: window.getNormalBounds(), maximized: window.isMaximized(), fullscreen: window.isFullScreen() }, event === 'close')
     } catch (error) { console.error('Crate window state was not saved:', String(error)) }
   }
-  for (const event of ['resized', 'moved', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'close']) window.on(event, save)
+  for (const event of ['resized', 'moved', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'close']) window.on(event, () => save(event))
 }
 export function registerDesktopLifecycle(value) {
   lifecycle = value

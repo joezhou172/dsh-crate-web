@@ -5,7 +5,7 @@ import { join } from 'node:path'
 const root = new URL('../', import.meta.url)
 const version = JSON.parse(await readFile(new URL('package.json', root), 'utf8')).version
 if (!/^\d+\.\d+\.\d+-preview\.\d+$/.test(version)) throw Error('Desktop component requires an explicit Preview release version')
-const id = 'desktop-multiversion-bootstrap-3'
+const id = 'desktop-multiversion-bootstrap-4'
 const supportedBuilds = JSON.parse(await readFile(new URL('packaging/desktop-bootstrap/builds.json', root), 'utf8'))
 const files = ['desktop-profile-adapter.mjs', 'desktop-instances.mjs', 'desktop-maintenance.mjs',
   'scripts/desktop-profile-patch.py', 'scripts/desktop-patch-launcher.py', 'scripts/desktop-setup-worker.py', 'packaging/desktop-bootstrap/builds.json']

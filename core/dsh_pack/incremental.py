@@ -250,8 +250,10 @@ def plan_incremental(source, home, name, mode, options, directory):
     original_bundles = json.loads((target / 'package.json').read_bytes()).get('dsh', {}).get('profile', {}).get('bundles', [])
     disabled_retired = [n for n in original_bundles if n in retired_names]
     try:
+        # 本地增量基线必须完整保留目标机自己的工作区目录。
         baseline = export_profile(target, Path(directory) / 'baseline.dshcrate', options=ExportOptions(
-            environment=environment, export_mode='freeze', compression='fast', retired_bundles=tuple(retired_names))).data
+            environment=environment, export_mode='freeze', compression='fast', retired_bundles=tuple(retired_names),
+            keep_workspace_paths=True)).data
     except ExportError as error:
         raise PackImportError('无法准备现有环境的增量基线', stage='planning',
                               code='INCREMENTAL_BASELINE_FAILED', details={'originalError': error.as_dict()}) from error
@@ -431,13 +433,40 @@ def execute_incremental(source, home, name, mode, options, token, directory):
     return result
 
 
-def recover_interrupted(home, name):
+def _waiting_for_boot(home, journal, transaction):
+    """提交仅表示文件已就位。只有同一维护任务和快照的启动确认才能释放原件。"""
+    job = transaction.get('maintenanceJob')
+    if not job or not (transaction.get('storageUpdates') or transaction.get('sessionFiles')):
+        return False
+    if not (journal.parent / 'session-stage').exists():
+        return False
+    if not isinstance(job, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', job):
+        return True
+    path = Path(home).resolve() / '.dsh-pack' / 'maintenance' / job / 'result.json'
+    try:
+        if path.resolve() != path:
+            return True
+        report = json.loads(path.read_text(encoding='utf-8'))
+        return not (report['status'] == 'ready' and report['target'] == transaction['target']
+                    and Path(report['result']['snapshot']['profile']) == journal.parent)
+    except (OSError, KeyError, ValueError, TypeError):
+        return True
+
+
+def recover_interrupted(home, name, *, rollback_job=None):
     from .snapshot import Snapshot, save_json
+    pending = False
     for path in (Path(home) / '.dsh-pack' / 'snapshots').glob('*/transaction.json'):
         transaction = json.loads(path.read_text(encoding='utf-8'))
         if transaction.get('target') != name:
             continue
         if transaction.get('status') in {'complete', 'restored'}:
+            if transaction['status'] == 'complete':
+                if rollback_job and transaction.get('maintenanceJob') == rollback_job:
+                    continue
+                if _waiting_for_boot(home, path, transaction):
+                    pending = True
+                    continue
             _discard_portable_stage(path, transaction)
             continue
         for root in reversed(transaction['snapshots']):
@@ -447,10 +476,11 @@ def recover_interrupted(home, name):
         _discard_portable_stage(path, transaction)
         transaction['status'] = 'restored'
         save_json(path, transaction)
+    return pending
 
 
 @contextmanager
-def target_lock(home, name):
+def target_lock(home, name, *, rollback_job=None):
     """系统文件锁随进程退出释放；恢复日志在下一次执行前处理。"""
     from .importer import _validate_profile_name
     _validate_profile_name(name)
@@ -474,7 +504,8 @@ def target_lock(home, name):
             raise PackImportError('已有导入操作，请等待完成', stage='planning', code='IMPORT_BUSY') from error
         if os.environ.get('DSH_PACK_ACTIVE_PROFILE') == name:
             raise PackImportError('请先切换到其他环境', stage='planning', code='TARGET_PROFILE_RUNNING')
-        recover_interrupted(home, name)
+        if recover_interrupted(home, name, rollback_job=rollback_job):
+            raise PackImportError('目标环境正在等待桌面启动确认或恢复，请稍后重试', stage='planning', code='IMPORT_BUSY')
         yield
 
 
@@ -600,6 +631,40 @@ def _publish_portable_files(home, journal, transaction):
         os.link(stage, target)
 
 
+def _check_committed_files(home, journal, transaction, *, restored):
+    """已提交的维护事务必须有原件。恢复前检查全部路径，恢复后逐项核验。"""
+    for relative, hashes in transaction.get('storageUpdates', {}).items():
+        stage, target, backup = _storage_update_paths(home, journal, relative)
+        if not backup.is_file() or sha256_bytes(_read_storage(backup)) != hashes['before']:
+            raise ValueError('存储原件缺失或已变化，无法确认恢复')
+        if target.is_file() and target.samefile(backup):
+            continue
+        if restored:
+            raise ValueError('未能恢复存储原件，已保留现场')
+        # 允许中断发生在移除新文件和重新链接原件之间。
+        if target.exists() and (not stage.is_file() or not target.samefile(stage)
+                                or sha256_bytes(_read_storage(target)) != hashes['after']):
+            raise ValueError('更新后的存储已发生变化，已保留现场')
+    for relative, digest in transaction.get('sessionFiles', {}).items():
+        stage, target = _portable_paths(home, journal, relative)
+        if target.exists() and (restored or not stage.is_file() or not target.samefile(stage)
+                                or sha256_bytes(_read_storage(target)) != digest):
+            raise ValueError('新增数据仍存在或已发生变化，已保留现场')
+
+
+def rollback_committed(home, journal, transaction):
+    from .snapshot import Snapshot, save_json
+    _check_committed_files(home, journal, transaction, restored=False)
+    for saved in reversed(transaction['snapshots']):
+        Snapshot.reopen(home, saved).rollback()
+    _rollback_portable_files(home, journal, transaction)
+    _check_committed_files(home, journal, transaction, restored=True)
+    _cleanup_stage(home, transaction)
+    transaction['status'] = 'restored'
+    save_json(journal, transaction)
+    _discard_portable_stage(journal, transaction)
+
+
 def _rollback_portable_files(home, journal, transaction):
     import errno
     from .portability import _inside
@@ -643,6 +708,9 @@ def _discard_portable_stage(journal, transaction):
 
 
 def _finish_portable_stage(journal, transaction, result):
+    if transaction.get('maintenanceJob') and transaction['status'] == 'complete':
+        # 启动失败仍须恢复存储。等待 Desktop 写入 ready 后，在下次目标操作时清理。
+        return
     try:
         _discard_portable_stage(journal, transaction)
     except OSError as error:

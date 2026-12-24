@@ -1,6 +1,7 @@
 import { CrateIcon } from './CrateIcon.tsx'
 import { errorDisplay } from './request-feedback.mjs'
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { copyDiagnosticSelection, prepareSharedDiagnostic } from './diagnostic-sharing.ts'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { DshCrateLocaleKey } from './locales.ts'
 
 type T = (key: DshCrateLocaleKey) => string
@@ -21,6 +22,7 @@ export function ReportDialog({ value, t, bridge, onClose }: {
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
+  const manualCopy = useRef<HTMLTextAreaElement>(null)
   const sending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(false)
@@ -36,6 +38,8 @@ export function ReportDialog({ value, t, bridge, onClose }: {
   const summary = record.scope === 'post-import' || record.scope === 'request' ? errorDisplay(JSON.stringify(record), t) : typeof diagnostic.message === 'string' ? diagnostic.message.split(/\r?\n/)[0] : ''
   const stage = typeof diagnostic.stage === 'string' ? diagnostic.stage : ''
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+  const hiddenPath = t('hiddenAbsolutePath')
+  const shared = useMemo(() => prepareSharedDiagnostic(text, hiddenPath), [text, hiddenPath])
   useEffect(() => {
     if (!busy && (sent || sendError)) closeButton.current?.focus()
   }, [busy, sent, sendError])
@@ -69,34 +73,55 @@ export function ReportDialog({ value, t, bridge, onClose }: {
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
     }
   }, [])
+  const offerManualCopy = () => {
+    setFeedback('copyFailed')
+    manualCopy.current?.focus()
+  }
   const copy = async () => {
-    try { await navigator.clipboard.writeText(text); setFeedback('diagnosticCopied') }
-    catch { setFeedback('copyFailed') }
+    try { await navigator.clipboard.writeText(shared.text); setFeedback('diagnosticCopied') }
+    catch { offerManualCopy() }
   }
   const forward = async () => {
     if (!target || !bridge || sending.current || sent) return
     sending.current = true
     setBusy(true); setSendError(''); setFeedback(undefined)
     try {
-      await bridge.forwardToAgent(`${t('agentPrompt')}\n\n${text}`, target.id)
+      await bridge.forwardToAgent(`${t('agentPrompt')}\n\n${shared.text}`, target.id)
       setSent(true); setFeedback('forwarded')
     } catch (error) {
       setFeedback('forwardFailed')
       setSendError(error instanceof Error ? error.message : String(error))
     } finally { sending.current = false; setBusy(false) }
   }
-  return <dialog ref={dialog} className="dsh-crate-report-dialog" aria-labelledby="crate-report-title" onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
+  return <dialog ref={dialog} className="dsh-crate-report-dialog" aria-labelledby="crate-report-title"
+    onCancel={event => { event.preventDefault(); if (!busy) onClose() }}
+    onCopy={event => {
+      if (event.target === manualCopy.current) return
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || !event.currentTarget.contains(selection.anchorNode)) return
+      const result = copyDiagnosticSelection(event, selection.toString(), hiddenPath)
+      if (result === 'blocked') offerManualCopy()
+      if (result === 'masked') setFeedback('diagnosticPathsHidden')
+    }}>
     <header><div className="dsh-crate-report-heading">{failed ? <span className="dsh-crate-warning" aria-hidden="true">!</span> : <CrateIcon name="file" />}<h3 id="crate-report-title">{t(failed ? 'reportTitle' : 'reportBody')}</h3></div><button ref={closeButton} type="button" className="dsh-crate-close" aria-label={t('close')} disabled={busy} onClick={onClose}><CrateIcon name="close" /></button></header>
     {summary ? <p className="dsh-crate-error-summary">{summary}</p> : null}
     {stage ? <span className="dsh-crate-stage">{stage}</span> : null}
     <label className="dsh-crate-diagnostic-label" htmlFor="crate-diagnostic-text">{t('reportBody')}</label>
     <pre id="crate-diagnostic-text" tabIndex={0} aria-label={t('fullDiagnostic')}>{text}</pre>
+    {shared.redacted ? <p id="crate-diagnostic-sharing" className="dsh-crate-muted">{t('diagnosticSharingNotice')}</p> : null}
     <div className="dsh-crate-recipient"><CrateIcon name="chat" /><span>{t('agentTarget')}</span><strong>{target ? target.title : t('agentUnavailable')}</strong></div>
     <div className="dsh-crate-dialog-actions">
-      <button className="dsh-crate-secondary" type="button" onClick={() => void copy()}><CrateIcon name="copy" />{t('copyDiagnostic')}</button>
-      <button className="dsh-crate-button" type="button" disabled={!target || busy || sent} title={t('forwardHint')} onClick={() => void forward()}><CrateIcon name="send" />{busy ? t('forwarding') : sent ? t('forwarded') : t('forwardToAgent')}</button>
+      <button className="dsh-crate-secondary" type="button" aria-describedby={shared.redacted ? 'crate-diagnostic-sharing' : undefined} onClick={() => void copy()}><CrateIcon name="copy" />{t('copyDiagnostic')}</button>
+      <button className="dsh-crate-button" type="button" aria-describedby={shared.redacted ? 'crate-diagnostic-sharing' : undefined} disabled={!target || busy || sent} title={t('forwardHint')} onClick={() => void forward()}><CrateIcon name="send" />{busy ? t('forwarding') : sent ? t('forwarded') : t('forwardToAgent')}</button>
     </div>
-    {feedback ? <p role="status">{t(feedback)}</p> : null}
+    {feedback ? <p role="status">{t(feedback)}{shared.redacted && (feedback === 'diagnosticCopied' || feedback === 'forwarded') ? ' · ' + t('diagnosticPathsHidden') : ''}</p> : null}
+    {feedback === 'copyFailed' ? <textarea ref={manualCopy} readOnly autoFocus tabIndex={0} rows={4}
+      aria-label={t('manualCopyLabel')} aria-describedby={shared.redacted ? 'crate-diagnostic-sharing' : undefined}
+      value={shared.text} onFocus={event => {
+        event.currentTarget.select()
+        // 从关闭按钮反向换焦时，全选文本不会自动滚回可视区。
+        event.currentTarget.scrollIntoView({ block: 'nearest' })
+      }} /> : null}
     {sendError ? <details><summary>{t('forwardFailureDetails')}</summary><pre>{sendError}</pre></details> : null}
   </dialog>
 }

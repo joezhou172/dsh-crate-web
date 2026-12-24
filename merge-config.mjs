@@ -1,7 +1,7 @@
 /** 只解析配置，不求值 !!js；按映射键与 Cordis row id 合并。 */
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 const require = createRequire(join(process.argv[2], 'package.json'))
 const { parseDocument, isMap, isSeq, isAlias, isScalar, visit } = require('yaml')
 const input = JSON.parse(readFileSync(0, 'utf8'))
@@ -44,6 +44,42 @@ if (input.operation === 'workspace-model-selectors') {
     rest = rest.slice(0, node.range[0]) + rest.slice(node.range[1])
   }
   process.stdout.write(JSON.stringify(safe && !markers.test(rest)))
+  process.exit(0)
+}
+if (input.operation === 'omit-workspace-paths') {
+  const doc = parse(input.text)
+  let removed = 0
+  // 只沿宿主的行结构查找。插件自己的配置示例也可能有 id 和 config 字段。
+  const project = row => {
+    if (isSeq(row)) {
+      for (const child of row.items) project(child)
+      return
+    }
+    if (!isMap(row)) return
+    project(row.get('insert', true))
+    const config = row.get('config', true)
+    if (row.get('group')) project(config)
+    if (row.get('id') !== 'workspace-controller' && row.get('name') !== '@deepseek-ai/dsh-api-workspace-controller') return
+    if (config?.tag || config?.anchor) throw Error('工作区需要静态配置')
+    if (!isMap(config) || !config.has('documentsDirectory')) return
+    const node = config.get('documentsDirectory', true)
+    if (!isScalar(node) || node.tag || node.anchor || typeof node.value !== 'string') {
+      throw Error('工作区目录需要静态字符串')
+    }
+    // win32.isAbsolute 同时识别盘符、UNC 和以 / 开头的路径。保留相对值。
+    if (win32.isAbsolute(node.value) || /^file:[\\/]/i.test(node.value)) {
+      config.delete('documentsDirectory')
+      removed++
+    }
+  }
+  project(doc.contents)
+  let text = input.text
+  if (removed) {
+    text = doc.toString()
+    if (!input.text.endsWith('\n')) text = text.replace(/\n$/, '')
+    if (input.text.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n')
+  }
+  await new Promise(resolve => process.stdout.write(JSON.stringify({ removed, text }), resolve))
   process.exit(0)
 }
 if (input.operation === 'model-api') {
@@ -137,5 +173,11 @@ function merge(a, b, depth = 0) {
   }
   return input.mode === 'add' ? a : b?.clone() ?? null
 }
+const before = target.toString()
 target.contents = merge(target.contents, source.contents)
-process.stdout.write(JSON.stringify({ content: target.toString() }))
+const merged = target.toString()
+// 保留无实质变更时的原文，实际合并时沿用目标文件统一的 CRLF 换行。
+const content = merged === before ? input.target
+  : input.target.includes('\r\n') && !/(^|[^\r])\n/.test(input.target)
+    ? merged.replace(/\r?\n/g, '\r\n') : merged
+process.stdout.write(JSON.stringify({ content }))

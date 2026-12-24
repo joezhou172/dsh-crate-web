@@ -61,6 +61,15 @@ export class DesktopMaintenance {
       try{await this.invoke(job,true);this.finish(job,this.result(job));this.lifecycle.restart()}catch(recovery){latest.lastResult.recoveryError=String(recovery);this.manager.write(latest)}
     }
   }
+  // 写入启动确认后，桌面可能在清理维护状态之前退出。下次只补写结果。
+  finishConfirmed(job, op) {
+    if (op.phase !== 'booting' || !existsSync(join(job.dir, 'result.json'))) return false
+    const result = this.result(job)
+    if (result.status !== 'ready') return false
+    if (job.target !== op.target || result.target !== job.target) throw Error('启动确认与维护目标不符，已保留现场')
+    this.finish(job, result)
+    return true
+  }
   startup() {
     const state=this.manager.read(),op=state.maintenance
     if(!op)return
@@ -75,18 +84,50 @@ export class DesktopMaintenance {
     }
     if(op.phase==='awaiting-boot'){op.phase='booting';state.recoveryProfile=job.target;this.manager.write(state);return}
     if(op.phase==='queued'){delete state.maintenance;state.lastResult={status:'failed',message:'维护在停机前中断，环境未修改'};this.manager.write(state);return}
+    if (this.finishConfirmed(job, op)) return
     this.invoke(job,true,true);this.finish(job,this.result(job))
   }
   finish(job,result) {
     const state=this.manager.read()
-    state.lastResult={status:result.status==='restored'?'failed':'ready',stage:'maintenance',profileName:job.target,restored:result.restored===true,message:result.status==='restored'?'导入或启动失败，已恢复原环境':'停机快照和导入完成，桌面已启动',details:result.error,snapshot:result.result?.snapshot,report:join(job.dir,'result.json')}
+    const restored = result.status === 'restored'
+    const skipped = Array.isArray(result.result?.skippedPlugins) ? result.result.skippedPlugins.length : 0
+    const degraded = !restored && (result.result?.completionStatus === 'DEGRADED' || skipped > 0)
+    const message = restored ? '导入或启动失败，已恢复原环境'
+      : degraded ? '桌面已启动，导入已降级' + (skipped ? '，跳过 ' + skipped + ' 个插件' : '') + '。插件功能未验证，请查看报告。'
+      : '停机快照和导入完成，桌面已启动'
+    state.lastResult = {
+      status: restored ? 'failed' : 'ready', stage: 'maintenance', profileName: job.target,
+      restored: result.restored === true, message, details: result.error,
+      ...(degraded ? { completionStatus: 'DEGRADED' } : {}),
+      snapshot: result.result?.snapshot, report: join(job.dir, 'result.json')
+    }
     if(state.pending?.defaultProbe && state.pending.target===job.target)delete state.pending
     delete state.maintenance;state.recoveryProfile=job.target;this.manager.write(state)
   }
-  ready() { const op=this.manager.read().maintenance;if(op?.phase==='booting'){const job=this.job(op.id),result=this.result(job);result.status='ready';save(join(job.dir,'result.json'),result);this.finish(job,result);return true}return false }
+  ready() {
+    const state = this.manager.read(), op = state.maintenance
+    if (op?.phase !== 'booting') return false
+    const job = this.job(op.id), result = this.result(job)
+    if (result.status === 'ready') return this.finishConfirmed(job, op)
+    if (this.manager.selected !== job.target || op.target !== job.target ||
+        result.target !== job.target || result.status !== 'awaiting-boot') {
+      state.lastResult = {
+        status: 'failed', stage: 'maintenance', profileName: job.target, restored: false,
+        message: '当前启动的环境或维护记录与导入目标不符，尚未确认导入。快照已保留，请重启桌面以重试恢复。',
+        report: join(job.dir, 'result.json')
+      }
+      this.manager.write(state)
+      return false
+    }
+    result.status = 'ready'
+    save(join(job.dir, 'result.json'), result)
+    this.finish(job, result)
+    return true
+  }
   async failed(message) {
     const op=this.manager.read().maintenance;if(op?.phase!=='booting')return false
     const job=this.job(op.id)
+    if (this.finishConfirmed(job, op)) return true
     try { await this.lifecycle.stop();await this.invoke(job,true);const result=this.result(job);result.error=message;this.finish(job,result);this.lifecycle.restart();return true }
     catch(error) {
       const state=this.manager.read()
