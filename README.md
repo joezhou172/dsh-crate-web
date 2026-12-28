@@ -10,14 +10,14 @@
 
 ## 安装
 
-当前预览版：**`dsh-crate-web@0.1.2-preview.27`**。需要预览功能时请指定完整版本。
+当前预览版：**`dsh-crate-web@0.1.2-preview.28`**。需要预览功能时请指定完整版本。
 
 Desktop 用户在目标桌面窗口的插件管理中安装上述包，按提示重启后打开 **Settings → DSH Crate**，无需另外启动 Web 实例。
 
 命令行用户将下面的 `web` 替换为实际环境名：
 
 ```powershell
-dsh plugin --profile web add dsh-crate-web@0.1.2-preview.27
+dsh plugin --profile web add dsh-crate-web@0.1.2-preview.28
 ```
 
 全局 npm 安装不能替代安装到 DSH 环境。Windows x64 包包含 Python 运行时。请使用准确包名 `dsh-crate-web`；`dsh-crate` 是其他项目，不是本插件的替代安装名。
@@ -30,11 +30,13 @@ dsh plugin --profile web add dsh-crate-web@0.1.2-preview.27
 - 新建环境导入支持恢复格式版本 4 包中选定的会话。接收端使用同名会话文件时，导入会停止并保留已有记录。也可向已有环境只新增、更新并合并插件。先预检、预览差异，再确认执行。
 - 已有目标导入前快照，导入事务失败时恢复；恢复失败明确提示并保留现场。后续独立功能验证失败不自动回滚。
 - 对明确的问题插件提供保留、跳过或手动选版，重新预检后执行；不自动替换为 latest，也不支持任意降级。
-- 界面跟随 DSH 中英文与深浅色；完整诊断可查看、复制，并在会话服务可用时转发给选定 Agent。
+- 界面跟随 DSH 中英文与深浅色。可在本机查看完整诊断。复制或向选定 Agent 转发时，Crate 默认遮蔽绝对路径。
 
 ## Desktop 支持
 
-桌面增强组件后台准备，校验通过后才可启用。修改桌面程序及退出重启需要确认，未知宿主制品不应用补丁。
+Preview.28 支持 DSH 0.3 的 Web 环境管理与迁移。如果以前导入的环境在升级后无法启动，请先查看[旧 Web 组件的检查和恢复步骤](./docs/desktop-compatibility.md#升级后提示缺少-webstartup)。
+
+桌面增强组件仍仅支持兼容表中的指定构建，后台准备并校验通过后才可启用。修改桌面程序及退出重启需要确认，未知宿主制品不应用补丁。
 
 适配 Windows x64 上的指定 DSH Desktop 构建；版本、哈希及验收边界见[桌面兼容说明](./docs/desktop-compatibility.md)。启用后支持单实例切换、多 Desktop 分别启停、默认环境和确认后替换 desktop；Web 单独管理。运行中的环境覆盖需要协调停机与快照。
 
