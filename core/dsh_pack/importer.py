@@ -930,32 +930,51 @@ def _network_dependency_spec(plugin: Mapping[str, Any]) -> str:
     return specifier[len(prefix):] if specifier.startswith(prefix) else specifier
 
 
-def _host_dependency_overrides(data: PackData, options: ImportOptions) -> tuple[dict[str, str], list[dict[str, Any]]]:
+_WEB_APP = '@deepseek-ai/dsh-web-app'
+
+
+def _use_host_web_app(name: str, options: ImportOptions) -> bool:
+    """仅在宿主提供安装证据的受管重建中使用，证据由 _host_dependency_overrides 校验。"""
+    return name == _WEB_APP and options.host_bundles is not None and bool(options.pnpm_command)
+
+
+def _host_dependency_overrides(data: PackData, options: ImportOptions, *,
+                               web_reference: bytes | None = None) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Use dependencies from a verified installation anchor, never by name alone.
 
     Desktop supplies public manifest/file evidence read from its actual ASAR.
-    The Bundle artifact itself remains installed and managed by pnpm. Only its
-    already-present host dependencies are omitted from the Profile's pnpm tree,
-    where a second copy of host/native internals could shadow the official host.
+    Web 启动入口属于宿主。其本地副本会优先参与版本预检，即使用户已禁用所有第三方插件。
+    引用模式在安装源物化后，按与内嵌包相同的规则核对文件。
     """
     if options.host_bundles is None:
         return {}, []
     overrides: dict[str, str] = {}
     provided: list[dict[str, Any]] = []
     for plugin in data.plugins_lock['plugins']:
-        if not plugin.get('bundle', {}).get('enabled') or plugin.get('runtime', {}).get('source') != 'installation-anchor':
-            continue
-        artifact = plugin.get('artifact', {})
-        if artifact.get('mode') != 'embedded':
-            continue
         name = str(plugin['name'])
         host = options.host_bundles.get(name)
         def mismatch(message):
             return PackImportError(message, stage='planning', code='HOST_BUNDLE_MISMATCH', details={
                 'plugin': name, 'suggestedNextStep': '请使用与 Crate 实际制品一致的官方桌面安装锚点，或重新导出当前环境；不要用另一份宿主依赖覆盖原生运行时。'})
+        managed_web = _use_host_web_app(name, options)
+        if not plugin.get('bundle', {}).get('enabled') or plugin.get('runtime', {}).get('source') != 'installation-anchor':
+            if managed_web:
+                raise mismatch('Web 启动组件缺少安装锚点，无法安全地交给目标宿主')
+            continue
+        artifact = plugin.get('artifact', {})
+        if artifact.get('mode') != 'embedded' and not managed_web:
+            continue
         if not isinstance(host, Mapping) or not isinstance(host.get('manifest'), Mapping) or not isinstance(host.get('files'), Mapping):
             raise mismatch('the target host has no verified evidence for an installation-anchor Bundle')
-        content = data.plugin_artifacts[artifact['path'][len('plugins/'):]]
+        if managed_web and (host['manifest'].get('name') != name
+                            or host['manifest'].get('version') != expected_install_version(plugin)):
+            raise mismatch('Web 启动组件版本与目标宿主不符')
+        if artifact.get('mode') == 'embedded':
+            content = data.plugin_artifacts[artifact['path'][len('plugins/'):]]
+        elif web_reference is not None:
+            content = web_reference
+        else:
+            continue  # 预览阶段尚未取到引用制品。
         try:
             archive_context = tarfile.open(fileobj=BytesIO(content), mode='r:gz')
         except (tarfile.TarError, OSError) as error:
@@ -994,7 +1013,8 @@ def _host_dependency_overrides(data: PackData, options: ImportOptions) -> tuple[
                     if field == 'optionalDependencies':
                         continue
                     raise mismatch('a declared Bundle dependency is missing from the target host')
-                overrides[name + '>' + dependency] = '-'
+                if not managed_web:
+                    overrides[name + '>' + dependency] = '-'
                 provided.append({'bundle': name, 'name': dependency, 'requested': requested,
                                  'runtimeVersion': version, 'source': 'verified-installation-anchor'})
     return overrides, provided
@@ -1064,13 +1084,14 @@ def _pnpm_rebuild(profile: Path, data: PackData, plugins: list[Mapping[str, Any]
     """
     command = options.pnpm_command
     assert command
-    overrides, host_dependencies = _host_dependency_overrides(data, options)
     artifacts = profile / '.dsh-crate' / 'artifacts'
     artifacts.mkdir(parents=True, exist_ok=False)
     original = data.profile_files['package.json']
     (artifacts.parent / 'original-package.json').write_bytes(original)
     manifest = json.loads(original)
     dependencies: dict[str, str] = {}
+    host_artifacts: dict[str, str] = {}
+    web_reference = None
     for plugin in plugins:
         name = str(plugin['name'])
         artifact = plugin['artifact']
@@ -1093,8 +1114,16 @@ def _pnpm_rebuild(profile: Path, data: PackData, plugins: list[Mapping[str, Any]
             content = buffer.getvalue()
         filename = sha256_bytes(content) + '.tgz'
         (artifacts / filename).write_bytes(content)
-        dependencies[name] = 'file:./.dsh-crate/artifacts/' + filename
+        locator = 'file:./.dsh-crate/artifacts/' + filename
+        if _use_host_web_app(name, options):
+            # 保留制品和 bundles 顺序，不让 pnpm 将启动入口固定在 Profile 的查找路径中。
+            host_artifacts[name] = locator
+            if artifact['mode'] != 'embedded':
+                web_reference = content
+        else:
+            dependencies[name] = locator
         _remove_staged_package(profile, name, stage='configuration')
+    overrides, host_dependencies = _host_dependency_overrides(data, options, web_reference=web_reference)
     manifest['dependencies'] = dependencies
     # Imported optional packages are represented once in the rebuilt tree.
     manifest.pop('optionalDependencies', None)
@@ -1162,8 +1191,12 @@ def _pnpm_rebuild(profile: Path, data: PackData, plugins: list[Mapping[str, Any]
         modules_path.write_text(json.dumps(modules, indent=2) + '\n', encoding='utf-8')
     except (ValueError, KeyError, TypeError) as error:
         raise PackImportError('pnpm installation records cannot be safely relocated', stage='configuration', code='PACKAGE_MANAGER_STATE_UNSUPPORTED', details={'error': str(error)}) from error
+    if options.host_bundles is not None and os.path.lexists(_package_install_path(profile, _WEB_APP)):
+        raise PackImportError('依赖安装再次引入了会覆盖宿主的 Web 启动组件，请检查插件依赖',
+                              stage='configuration', code='HOST_BUNDLE_MISMATCH', details={'plugin': _WEB_APP})
     adaptation = _adapt_profile_patch(profile, options)
     return {'resolver': 'pnpm', 'scripts': 'ignored', 'packageImportMethod': 'copy', 'requests': dependencies, 'attempts': attempt + 1,
+            **({'hostBundleArtifacts': host_artifacts} if host_artifacts else {}),
             **({'profilePatchAdaptation': adaptation} if adaptation is not None else {}),
             'hostProvidedDependencies': host_dependencies,
             'workspaceSha256': sha256_bytes((profile / 'pnpm-workspace.yaml').read_bytes()),
@@ -1505,25 +1538,31 @@ def import_pack(
                     if not name.startswith('.dsh-crate/'):
                         (temp_profile / name).parent.mkdir(parents=True, exist_ok=True)
                         (temp_profile / name).write_bytes(data.profile_files[name])
+        installation = None
+        host_identities = {}
         if options.pnpm_command:
             selected = [plugin for plugin in lock_plugins if str(plugin['name']) in installed_names]
             # Validate the inputs before letting the manager consume them.
             for plugin in selected:
-                _verify_identity(temp_profile, plugin)
+                identity = _verify_identity(temp_profile, plugin)
+                if _use_host_web_app(plugin['name'], options):
+                    host_identities[plugin['name']] = identity
             try:
-                network_installs.append(_pnpm_rebuild(temp_profile, data, selected, options))
+                installation = _pnpm_rebuild(temp_profile, data, selected, options)
+                network_installs.append({k: v for k, v in installation.items() if k != 'hostBundleArtifacts'})
             except PackImportError as error:
                 if not options.allow_partial_plugins:
                     raise
                 from .partial_import import manager_exclusions
-                rejected = manager_exclusions(temp_profile, data, selected, options, error)
+                managed = [row for row in selected if row['name'] not in host_identities]
+                rejected = manager_exclusions(temp_profile, data, managed, options, error)
                 if not rejected or set(rejected) & set(options.unavailable_plugins):
                     raise
                 _cleanup(temp_profile)
                 temp_profile = None
                 return import_pack(source_path, home_path, _portable_staging=_portable_staging, _storage_update=_storage_update, options=replace(options,
                     unavailable_plugins={**options.unavailable_plugins, **rejected}))
-        installed = [_verify_identity(temp_profile, plugin) for plugin in lock_plugins
+        installed = [host_identities.get(plugin['name']) or _verify_identity(temp_profile, plugin) for plugin in lock_plugins
                      if str(plugin["name"]) in installed_names]
 
         if options.pnpm_command:
@@ -1576,8 +1615,8 @@ def import_pack(
                 'runtimeVerification': 'UNTESTED',
             }, ensure_ascii=False, indent=2), encoding='utf-8')
         (plan.metadata_path / "prepared.json").write_bytes(
-            json.dumps(_metadata_payload(plan, data, tuple(installed), pack_digest,
-                       network_installs[-1] if options.pnpm_command else None), ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+            json.dumps(_metadata_payload(plan, data, tuple(installed), pack_digest, installation),
+                       ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
         )
         for backup in (original_profile_backup, original_metadata_backup):
             if backup is None:

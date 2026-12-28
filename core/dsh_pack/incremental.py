@@ -134,6 +134,14 @@ def merge_packs(target: PackData, source: PackData, mode: str, command=None, *, 
     target_pkg = json.loads(target.profile_files['package.json'])
     source_pkg = json.loads(source.profile_files['package.json'])
     package = merge_json(target_pkg, source_pkg, mode)
+    # 安装锚点可以只列在 bundles 中。锁记录来自哪一侧，就沿用那一侧的依赖声明，
+    # 避免把另一侧留存的旧版本或 file: 请求重新合入环境。
+    for change in changes:
+        name = change['name']
+        chosen = target_pkg if change['action'] == 'keep' else source_pkg
+        if (change['after'].get('runtime', {}).get('source') == 'installation-anchor'
+                and name not in chosen.get('dependencies', {})):
+            package.get('dependencies', {}).pop(name, None)
     package_name = target_pkg.get('name') or source_pkg.get('name')
     if package_name is None:
         # 私有环境可以没有包名；写成 null 会令 Node 报 ERR_INVALID_PACKAGE_CONFIG。

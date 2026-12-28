@@ -19,9 +19,34 @@ export function hostRuntimeVersion(): string | undefined {
   } catch { return undefined }
 }
 
-export function rejectRequest(connection: { requestRejection(request: unknown): number | undefined } | undefined,
-  req: unknown, res: { writeHead(status: number, headers?: Record<string, string>): unknown; end(body?: string): unknown }): boolean {
-  const status = connection?.requestRejection(req) ?? (connection ? undefined : 503)
+export interface RequestConnection {
+  requestRejection?(request: unknown): number | undefined
+}
+
+export interface RequestPeer {
+  readonly principal: { readonly kind: string }
+  readonly signal: { readonly aborted: boolean }
+}
+
+function rejectionStatus(connection: RequestConnection | undefined, req: unknown, peer?: RequestPeer): number | undefined {
+  if (!connection) return 503
+  // 0.2 的 WebServer 只传入 req、res，仍须由连接服务检查来源与身份。
+  if (typeof connection.requestRejection === 'function') {
+    const status = connection.requestRejection(req)
+    if (status !== undefined) return status === 401 || status === 403 ? status : 503
+    if (peer === undefined) return
+  }
+  // 0.3 已完成准入。管理和下载只信任宿主传入的有效所有者，不从请求中推断身份。
+  if (typeof peer?.signal?.aborted !== 'boolean') return 503
+  if (peer.signal.aborted) return 401
+  if (peer.principal?.kind !== 'owner') return 403
+}
+
+export function rejectRequest(connection: RequestConnection | undefined, req: unknown,
+  res: { writeHead(status: number, headers?: Record<string, string>): unknown; end(body?: string): unknown },
+  peer?: RequestPeer): boolean {
+  let status: number | undefined
+  try { status = rejectionStatus(connection, req, peer) } catch { status = 503 }
   if (status === undefined) return false
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(JSON.stringify({ status: 'failed', error: {

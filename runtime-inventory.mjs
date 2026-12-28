@@ -2,9 +2,10 @@
 const phases = { 0: 'pending', 1: 'loading', 2: 'active', 3: 'failed', 4: null, 5: 'unloading' }
 export function readRuntimeInventory(ctx) {
   const rows = []
-  const loader = ctx?.loader
-  if (!loader || typeof loader.entries !== 'function') return { rows, complete: false }
   try {
+    // 未注入 Loader 时，Cordis 可能在读取属性时就抛错。
+    const loader = ctx?.loader
+    if (!loader || typeof loader.entries !== 'function') return { rows, complete: false }
     for (const entry of loader.entries()) {
       if (entry.options.group) continue
       if (typeof entry.options.name !== 'string' || typeof entry.id !== 'string') throw new Error('invalid Loader row')

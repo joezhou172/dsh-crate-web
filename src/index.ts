@@ -23,7 +23,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { readHistory, record as appendHistory, type HistoryItem } from './history.ts'
-import { copyPackage, desktopRuntimeRoot, hostRuntimeVersion, materializeDesktopModules, rejectRequest, writeDesktopHostBundles } from './desktop.ts'
+import { copyPackage, desktopRuntimeRoot, hostRuntimeVersion, materializeDesktopModules, rejectRequest, type RequestConnection, type RequestPeer, writeDesktopHostBundles } from './desktop.ts'
 import { bundledPnpmPath, hostRuntime } from './host-runtime.ts'
 import { prepareVerifyArgs } from './verify.ts'
 
@@ -1295,44 +1295,49 @@ export function apply(ctx: Context, config: WindowsTerminalConfig = {}): void {
       }, 'dsh-crate-web: optional Windows terminal host')
     })
   }
-  const connection = (ctx as unknown as { connection?: { requestRejection(req: unknown): number | undefined } }).connection
+  const connection = (ctx as unknown as { connection?: RequestConnection }).connection
+  const protectedRoute = (path: string, handle: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>) => ({
+    kind: 'exact' as const,
+    auth: 'required' as const,
+    path,
+    handler(req: IncomingMessage, res: ServerResponse, peer?: RequestPeer) {
+      if (rejectRequest(connection, req, res, peer)) return
+      return handle(req, res)
+    },
+  })
   ctx.effect(() => {
-    const disposeApi = ctx.webServer.register({
-      kind: 'exact',
-      path: API_PATH,
-      handler: async (req, res) => {
-        if (rejectRequest(connection, req, res)) return
-        if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+    const api = protectedRoute(API_PATH, async (req, res) => {
+      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+      try {
+        const inventory = readRuntimeInventory(ctx)
+        const workspace = await ensureWorkspace(home, deferred)
+        let result: JsonObject
         try {
-          const inventory = readRuntimeInventory(ctx)
-          const workspace = await ensureWorkspace(home, deferred)
-          let result: JsonObject
-          try {
-            const body = await readBody(req, workspace)
-            result = await handleApi(home, body, workspace, inventory.rows, inventory.complete)
-          } finally { await workspace.cleanup() }
-          json(res, 200, result)
-        } catch (error) {
-          json(res, 400, { status: 'failed', error: { message: failMessage(error) } })
-        }
-      },
+          const body = await readBody(req, workspace)
+          result = await handleApi(home, body, workspace, inventory.rows, inventory.complete)
+        } finally { await workspace.cleanup() }
+        json(res, 200, result)
+      } catch (error) {
+        json(res, 400, { status: 'failed', error: { message: failMessage(error) } })
+      }
     })
-    const disposeDownload = ctx.webServer.register({
-      kind: 'exact',
-      path: DOWNLOAD_PATH,
-      handler: (req, res) => {
-        if (rejectRequest(connection, req, res)) return
-        void handleDownload(home, req, res).catch(error => {
-          if (res.destroyed || res.writableEnded) return
-          if (res.headersSent) { res.destroy(); return }
-          if (req.method === 'HEAD') { res.writeHead(404); res.end(); return }
-          const message = error instanceof Error && 'code' in error
-            ? '归档不可用，请确认文件存在且未被占用后重试。 / Check that the archive exists and is not in use, then retry.'
-            : failMessage(error)
-          json(res, 404, { status: 'failed', error: { message } })
-        })
-      },
+    const download = protectedRoute(DOWNLOAD_PATH, (req, res) => {
+      return handleDownload(home, req, res).catch(error => {
+        if (res.destroyed || res.writableEnded) return
+        if (res.headersSent) { res.destroy(); return }
+        if (req.method === 'HEAD') { res.writeHead(404); res.end(); return }
+        const message = error instanceof Error && 'code' in error
+          ? '归档不可用，请确认文件存在且未被占用后重试。 / Check that the archive exists and is not in use, then retry.'
+          : failMessage(error)
+        json(res, 404, { status: 'failed', error: { message } })
+      })
     })
+    const disposeApi = ctx.webServer.register(api)
+    let disposeDownload: () => void
+    try { disposeDownload = ctx.webServer.register(download) } catch (error) {
+      disposeApi()
+      throw error
+    }
     return () => { disposeApi(); disposeDownload(); closeOpenedProfiles(home) }
   }, 'dsh-crate-web: local Core bridge')
 }

@@ -82,7 +82,6 @@ def adapt_data(data, target_version, host_bundles, modules):
         filename = name.replace("@", "").replace("/", "-") + "-" + target_version + ".tgz"
         result.plugin_artifacts[filename] = content
         row["artifact"] = {"mode": "embedded", "path": "plugins/" + filename, "sha256": sha256_bytes(content)}
-        row["requested"] = {"sourceType": "registry", "specifier": target_version}
         row["resolved"] = {"version": "unknown", "locator": "unknown"}
         previous_runtime_version = row["runtime"].get("version", "unknown")
         row["runtime"]["version"] = target_version
@@ -90,6 +89,10 @@ def adapt_data(data, target_version, host_bundles, modules):
             row["bundle"]["patch"] = package.get("dsh", {}).get("bundle", {}).get("patch")
         if name in manifest.get("dependencies", {}):
             manifest["dependencies"][name] = target_version
+            row["requested"] = {"sourceType": "registry", "specifier": target_version}
+        else:
+            # 只有 Bundle 启用记录时，宿主版本不代表环境声明了 registry 依赖。
+            row["requested"] = {"sourceType": "unknown", "specifier": "unknown"}
         changes.append({"name": name, "from": previous_runtime_version, "to": target_version,
                         "source": "verified-target-installation", "sha256": sha256_bytes(content)})
     if not changes:
