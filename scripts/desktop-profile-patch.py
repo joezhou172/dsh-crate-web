@@ -26,19 +26,26 @@ def once(text, old, new):
         raise ValueError('官方源码锚点不唯一或已改变；拒绝修改')
     return text.replace(old, new, 1)
 
-def edit(main, host):
-    main = once(main, '\t\tif (!graceful) child.kill("SIGTERM");', '\t\tif (!graceful && requireGraceful) throw new Error("Crate maintenance: normal shutdown timed out; no force termination or snapshot was performed");\n\t\tif (!graceful) child.kill("SIGTERM");')
-    main = 'import { screen as crateScreen } from "electron";\nimport { desktopSelection, restoreDesktopWindow, registerDesktopLifecycle, handleDesktopHostMessage, handleDesktopFailure } from "./crate-desktop-profile.mjs";\n' + main
-    main = once(main, '\t\tmainWindow = window;', '\t\tmainWindow = window;\n\t\trestoreDesktopWindow(window, crateScreen.getAllDisplays());')
-    main = once(main, 'function reportFatal(error, source) {', 'function reportFatal(error, source) {\n\tif (handleDesktopFailure(error)) return;')
-    main = once(main, 'function resolveDesktopPaths(dshHome = resolveDshHome()) {\n\treturn {\n\t\tprofile: join(dshHome, "profiles", "desktop"),\n\t\tlock: join(dshHome, "profiles", "desktop", "lock")', 'function resolveDesktopPaths(dshHome = resolveDshHome()) {\n\tconst selected = desktopSelection(dshHome);\n\treturn {\n\t\tprofile: join(dshHome, "profiles", selected),\n\t\tlock: join(dshHome, "profiles", selected, "lock")')
-    main = once(main, 'child.on("message", (message) => {', 'child.on("message", (message) => {\n\t\t\tif (handleDesktopHostMessage(message, child)) return;')
+def patch_shutdown(main):
+    # 原生更新也会请求正常退出。单独标记 Crate 维护，让原生更新沿用自己的超时及恢复流程。
+    main = 'const crateMaintenanceStop = Symbol("Crate maintenance");\n' + main
+    terminate = '\t\tif (!graceful) child.kill("SIGTERM");'
+    main = once(main, terminate,
+                '\t\tif (!graceful && requireGraceful === crateMaintenanceStop) '
+                'throw new Error("Crate maintenance: normal shutdown timed out; no force termination or snapshot was performed");\n'
+                + terminate)
+    # 更新握手期间可能已由维护接管停机。与握手前相同，再确认宿主身份，避免共享一次停机。
+    handoff = '\t\t\trequireCleanStop = true;'
+    main = once(main, handoff,
+                '\t\t\tif (backend.host !== host) throw new DesktopUpdatePreparationError('
+                '"tasks-unavailable", locale.messages.updateTasksUnavailable);\n' + handoff)
     anchor = '\tconst platformView = new DesktopPlatformView('
     setup = '''\tregisterDesktopLifecycle({
         executable: process.execPath,
         quit: () => quitWithoutConfirmation(),
         stop: async () => {
-            requireCleanStop = true;
+            if (requireCleanStop || updateStoppedHost || shuttingDown) throw new Error("Crate maintenance: Desktop is already stopping");
+            requireCleanStop = crateMaintenanceStop;
             updateStopFailure = void 0;
             try { await backend.stop(); if (updateStopFailure) throw updateStopFailure; }
             finally { requireCleanStop = false; }
@@ -46,7 +53,15 @@ def edit(main, host):
         restart: () => { app.relaunch(); quitWithoutConfirmation(); }
     });
 '''
-    main = once(main, anchor, setup + anchor)
+    return once(main, anchor, setup + anchor)
+
+def edit(main, host):
+    main = patch_shutdown(main)
+    main = 'import { screen as crateScreen } from "electron";\nimport { desktopSelection, restoreDesktopWindow, registerDesktopLifecycle, handleDesktopHostMessage, handleDesktopFailure } from "./crate-desktop-profile.mjs";\n' + main
+    main = once(main, '\t\tmainWindow = window;', '\t\tmainWindow = window;\n\t\trestoreDesktopWindow(window, crateScreen.getAllDisplays());')
+    main = once(main, 'function reportFatal(error, source) {', 'function reportFatal(error, source) {\n\tif (handleDesktopFailure(error)) return;')
+    main = once(main, 'function resolveDesktopPaths(dshHome = resolveDshHome()) {\n\treturn {\n\t\tprofile: join(dshHome, "profiles", "desktop"),\n\t\tlock: join(dshHome, "profiles", "desktop", "lock")', 'function resolveDesktopPaths(dshHome = resolveDshHome()) {\n\tconst selected = desktopSelection(dshHome);\n\treturn {\n\t\tprofile: join(dshHome, "profiles", selected),\n\t\tlock: join(dshHome, "profiles", selected, "lock")')
+    main = once(main, 'child.on("message", (message) => {', 'child.on("message", (message) => {\n\t\t\tif (handleDesktopHostMessage(message, child)) return;')
     host = once(host, '\tconst projectDir = process.argv[3];', '\tconst projectDir = process.argv[3];\n\tconst crateProfileName = projectDir.replaceAll("\\\\", "/").split("/").at(-1);\n\tprocess.env.DSH_PROFILE = crateProfileName;\n\tprocess.env.DSH_CRATE_DESKTOP_ADAPTER = "1";')
     host = once(host, '\t\tprofile: "desktop",', '\t\tprofile: crateProfileName,')
     host = once(host, 'process.env.DSH_CRATE_DESKTOP_ADAPTER = "1";', 'process.env.DSH_CRATE_DESKTOP_ADAPTER = "1";\n\tprocess.env.DSH_CRATE_DESKTOP_INSTANCES = "1";')

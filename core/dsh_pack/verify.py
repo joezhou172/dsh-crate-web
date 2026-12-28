@@ -293,6 +293,15 @@ def _composition_step(options: "VerifyOptions") -> VerifyStep:
     issues: list[dict[str, Any]] = []
     installation = prepared.get('installation')
     rebuilt = isinstance(installation, Mapping) and installation.get('resolver') == 'pnpm'
+    web_app = '@deepseek-ai/dsh-web-app'
+    runtime_modules = Path(os.environ.get('DSH_PACK_RUNTIME_MODULES', ''))
+    host_artifacts = installation.get('hostBundleArtifacts', {}) if rebuilt else {}
+    if (not isinstance(host_artifacts, Mapping)
+            or any(key != web_app or not isinstance(value, str)
+                   or not any(row.get('name') == key for row in raw_plugins)
+                   for key, value in host_artifacts.items())):
+        issues.append({'code': 'REBUILD_STATE_INVALID', 'message': '宿主组件记录无效'})
+        host_artifacts = {}
     original_dependencies = None
     if rebuilt:
         try:
@@ -334,15 +343,44 @@ def _composition_step(options: "VerifyOptions") -> VerifyStep:
         requested_specifier = requested.get("specifier") if isinstance(requested, Mapping) else None
         resolved_version = expected_install_version(plugin)
         declared_spec = dependencies.get(name)
-        installed, installed_error = _package_manifest(profile_path, name)
+        package_path_for_plugin = profile_path / 'node_modules' / Path(*name.split('/'))
+        from_host = name in host_artifacts
+        runtime = plugin.get('runtime')
+        if from_host:
+            # 归档只用于核对来源。启动组件必须能从当前宿主读取，且不能被环境内的副本遮蔽。
+            bundle = plugin.get('bundle')
+            if (not runtime_modules.is_absolute() or not runtime_modules.is_dir()
+                    or os.path.lexists(package_path_for_plugin) or name in dependencies
+                    or not isinstance(runtime, Mapping) or runtime.get('source') != 'installation-anchor'
+                    or not isinstance(bundle, Mapping) or bundle.get('enabled') is not True):
+                issues.append({'code': 'HOST_BUNDLE_MISMATCH', 'plugin': name,
+                               'message': '缺少宿主安装锚点或本地副本覆盖了 Web 启动组件'})
+                continue
+            package_path_for_plugin = runtime_modules / name
+            installed, installed_error = _json_object(package_path_for_plugin / 'package.json')
+        else:
+            installed, installed_error = _package_manifest(profile_path, name)
+            # 旧版导入的本地文件可能与旧锁完全一致，却已和升级后的 Desktop 不兼容。
+            if (name == web_app and installed and runtime_modules.is_absolute()
+                    and isinstance(runtime, Mapping) and runtime.get('source') == 'installation-anchor'):
+                current, _ = _json_object(runtime_modules / web_app / 'package.json')
+                if (current and current.get('name') == web_app and current.get('version')
+                        and current['version'] != installed.get('version')):
+                    issues.append({'code': 'HOST_BUNDLE_MISMATCH', 'plugin': name,
+                                   'expected': current['version'], 'observed': installed.get('version'),
+                                   'message': '环境内的 Web 组件与当前宿主版本不同，可能导致 webStartup 无法启动。请在新环境中适配后导入。'})
         prepared_names = {row.get('name') for row in prepared.get('plugins', []) if isinstance(row, Mapping)}
         skipped_optional = plugin.get('required') is not True and name not in prepared_names and installed is None and declared_spec is None
         if rebuilt and not skipped_optional:
             try:
                 requests = installation.get('requests', {})
                 spec = requests.get(name) if isinstance(requests, Mapping) else None
+                if from_host:
+                    if not isinstance(requests, Mapping) or name in requests:
+                        raise ValueError('宿主启动组件不应出现在本地安装请求中')
+                    spec = host_artifacts[name]
                 match = re.fullmatch(r'file:\./\.dsh-crate/artifacts/([0-9a-f]{64})\.tgz', spec or '')
-                if not match or declared_spec != spec:
+                if not match or (not from_host and declared_spec != spec):
                     raise ValueError('local artifact dependency mapping mismatch')
                 if original_dependencies is None or original_dependencies.get(name, 'unknown') != requested_specifier:
                     raise ValueError('original Profile SPEC does not match plugins.lock')
@@ -373,7 +411,6 @@ def _composition_step(options: "VerifyOptions") -> VerifyStep:
             expected_bundles.append(name)
         if enabled and not skipped_optional:
             patch = bundle.get("patch")
-            package_path_for_plugin = profile_path / "node_modules" / Path(*name.split("/"))
             try:
                 read_bundle_patches(package_path_for_plugin, patch)
                 if installed is not None:

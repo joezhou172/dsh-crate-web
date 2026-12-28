@@ -72,5 +72,5 @@ jobs:
           tests/export_workspace.mjs tests/history_concurrency.mjs
           tests/import_choices.mjs tests/open_profile_lifecycle.mjs
           tests/opencode_go_compat.mjs tests/opencode_go_legacy_compat.mjs
-          tests/profile_names.mjs tests/request_feedback.mjs
+          tests/profile_names.mjs tests/request_admission.mjs tests/request_feedback.mjs
           tests/setup.mjs tests/verify_published_release.mjs

@@ -22,7 +22,7 @@ def deterministic_artifact(*args, **kwargs):
     return gzip.compress(gzip.decompress(artifact(*args, **kwargs)),mtime=0)
 
 
-class HostRetentionTests(unittest.TestCase):
+class HostRetentionFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve(); self.home = self.root/'home'
@@ -51,6 +51,8 @@ class HostRetentionTests(unittest.TestCase):
         for p in self.patches:p.start();self.addCleanup(p.stop)
         self.source=export_profile(source,self.root/'source.dshcrate',options=ExportOptions(environment=self.env,export_mode='freeze')).path
 
+
+class HostRetentionTests(HostRetentionFixture, unittest.TestCase):
     def test_add_keeps_third_party_but_uses_verified_host_after_commit(self):
         before=inventory(self.target); work=self.root/'plan'; work.mkdir()
         preview,path,_=plan_incremental(self.source,self.home,'target','add',self.options,work)

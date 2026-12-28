@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "desktop-multiversion-bootstrap-4",
-  "url": "https://github.com/joezhou172/dsh-crate-web/releases/download/v0.1.2-preview.27/desktop-multiversion-bootstrap-4.json",
-  "sha256": "899c5c69478df5d4a5883712fe46f54635748424638cd0b5fabac4834fd5e81a",
+  "id": "desktop-multiversion-bootstrap-5",
+  "url": "https://github.com/joezhou172/dsh-crate-web/releases/download/v0.1.2-preview.27/desktop-multiversion-bootstrap-5.json",
+  "sha256": "56c81b23aff25fe74591295b8f115359e17f830e0706fd6405b1ea1d6e435deb",
   "maxBytes": 2097152,
   "files": [
     "desktop-profile-adapter.mjs",

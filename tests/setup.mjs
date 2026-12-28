@@ -100,5 +100,40 @@ await check('multi-build receipts bind version and original hash; legacy manifes
   await writeFile(join(target, 'resources/app.asar.crate-original'), 'changed')
   assert.equal(await inspect(), 'failed')
 })
+await check('旧增强组件需要用户确认更新，未知桌面程序仍拒绝覆盖', async () => {
+  const source = join(import.meta.dirname, '../packaging/desktop-bootstrap')
+  const current = JSON.parse(await readFile(join(source, 'manifest.json'), 'utf8'))
+  const component = await readFile(join(source, 'component.json'))
+  assert.equal(hash(component), current.sha256)
+  const version = '0.2.2-rc.3'
+  const originalSha256 = hash('original')
+  const config = { ...current, supportedBuilds: { [version]: originalSha256 } }
+  await writeFile(join(pkg, 'packaging/desktop-bootstrap/manifest.json'), JSON.stringify(config))
+  await writeFile(join(pkg, 'packaging/desktop-bootstrap/component.json'), component)
+  const archive = join(target, 'resources/app.asar')
+  const receipt = join(target, 'resources/crate-profile-patch.json')
+  await writeFile(archive, 'patched')
+  await writeFile(join(target, 'resources/app.asar.crate-original'), 'original')
+  const offline = new CrateSetup({ home, packageRoot: pkg, desktopRoot: target, platform: 'win32',
+    fetcher: async () => { throw Error('不得联网下载') } })
+  for (const previous of [3, 4]) {
+    const old = { version, originalSha256, patchedSha256: hash('patched'), componentId: 'desktop-multiversion-bootstrap-' + previous }
+    await writeFile(receipt, JSON.stringify(old))
+    await offline.prepare()
+    const state = (await offline.status()).desktop
+    assert.equal(state.status, 'ready')
+    assert.equal(state.update, true)
+    assert.equal(state.componentId, current.id)
+    await assert.rejects(offline.schedule(false), /Confirm/)
+    assert.equal(await readFile(archive, 'utf8'), 'patched')
+    assert.deepEqual(JSON.parse(await readFile(receipt, 'utf8')), old)
+  }
+  await writeFile(archive, 'unknown desktop')
+  await offline.prepare()
+  assert.equal((await offline.status()).desktop.status, 'unsupported')
+  await assert.rejects(offline.schedule(true), /not ready/)
+  assert.equal(await readFile(archive, 'utf8'), 'unknown desktop')
+  await assert.rejects(access(join(home, '.dsh-pack/desktop-setup/task.json')))
+})
 await writeFile(join(root, 'report.json'), JSON.stringify({ status: 'PASS', checks, desktopWindowsOpened: 0 }, null, 2))
 console.log(JSON.stringify({ status: 'PASS', checks: checks.length, report: join(root, 'report.json') }))

@@ -4,7 +4,7 @@
 
 ## 构建识别
 
-组件 `desktop-multiversion-bootstrap-4` 同时检查桌面版本和原始 `app.asar` SHA-256。仅以下精确构建进入适配范围：
+组件 `desktop-multiversion-bootstrap-5` 同时检查桌面版本和原始 `app.asar` SHA-256。仅以下精确构建进入适配范围：
 
 | DSH Desktop | 原始 SHA-256 |
 |---|---|
@@ -13,6 +13,35 @@
 | 0.2.2-rc.3 | `14cfd81c9135bf0afb89417543c94f9ecfe09266574452a9b106890c698725ae` |
 
 未知版本、不同哈希、变动的原始备份或不匹配的补丁回执均拒绝覆盖。恢复时按回执绑定的准确版本校验，不会使用另一版本的原件。
+
+## 从已安装增强组件的 Desktop 升级
+
+第 5 版将 Crate 维护和 Desktop 自身的更新分开。Desktop 更新时沿用宿主原有的退出与失败恢复流程。退出超时且确认旧进程已经结束后，宿主可取消本次更新并重新打开工作区。若无法确认旧进程已经结束，不启动第二个宿主。Crate 维护时若等待正常退出超时，仍会停止操作，不强制终止进程，不继续快照或导入。
+
+在上表所列的旧版 Desktop 上，已有增强组件的用户需在 Crate 中确认组件更新，正常退出并重启 Desktop，确认组件安装完成后再发起 Desktop 更新。仅替换或禁用普通插件不会更新已安装的增强组件。
+
+已升级到 0.3 的用户请保留新版程序文件。Crate 的管理接口和下载支持新版请求验证，桌面增强组件仍只适用于上表中的构建。请勿用旧版 `app.asar` 备份覆盖 0.3。
+
+## 升级后提示缺少 webStartup
+
+如果故障报告写着 `webserver` 和 `connection` 都在等待 `webStartup`，先核对报告中的 `web-startup`、`web-runtime` 是否被禁用，再对照它们所用的 `@deepseek-ai/dsh-web-app` 和当前 Desktop 版本。
+
+已在 0.3.0-rc.5 上确认一种冲突。环境内的 `0.2.2-rc.3` 版 Web 组件要求旧版 `dsh-shell-env`。DSH 对这两个入口执行兼容检查时可能先读到环境中的副本，随后禁用两个入口。点击“禁用插件”会重置启用列表和补丁，已经安装的目录仍可能被选中。只修改依赖声明也无法排除残留目录。
+
+本地修复版在使用宿主证据和 pnpm 新建、导入或增量合并时，校验 Web 组件的清单与文件，保留归档和启用顺序，由当前宿主提供启动入口。如果安装过程中又在环境顶层装入同名包，导入会在提交前停止。独立导入没有宿主证据时仍保留随包制品。更新 Crate 本身不会改写以前导入的环境。
+
+校验旧环境时，如果安装目录与环境目录中的组件版本不同，即使旧组件与旧锁一致，也会提示 `HOST_BUNDLE_MISMATCH`。此时先排除环境内旧组件的影响。
+
+如果环境没有本地副本，升级后能启动，但校验旧归档提示 `PACKAGE_IDENTITY_MISMATCH`，请核对提示中的组件名和两个版本。当前宿主版本可能已经变化，严格校验仍使用原导入记录。保留原件，按当前宿主适配后导入独立环境，再核对启动和插件功能。不要把旧组件复制回来凑齐旧版本。
+
+### 恢复已有环境
+
+1. 正常退出使用该环境的全部 Desktop 进程。核对故障报告、实际环境目录和安装目录。只有在确认环境里的 Web 组件版本过旧、两个入口均因此被禁用，且宿主自带匹配的新版组件时，才适用下列操作。
+2. 先备份环境和对应导入记录。确认 `<环境>/node_modules/@deepseek-ai/dsh-web-app` 是独立普通目录，路径各层均无符号链接或目录联接。将这一个目录完整移到环境及模块搜索路径之外的同盘备份位置，保留原相对位置和校验记录。不改宿主文件、其他插件、会话或模型配置。
+3. 再启动 Desktop，检查工作区和需要的插件。若问题仍在，正常退出，确认原位置空闲后将旧目录原样放回，保留新的故障报告排查。遇到文件占用、路径不明、目录已被重新创建或版本不符时，先停止，避免覆盖文件。
+4. 移出目录仅用于恢复启动。旧的依赖清单和锁文件仍可能在重装时拉回旧包。建议用修复版在独立新环境中重新导入并验证，再决定是否切换。用过“禁用插件”的环境还要核对插件启用列表。
+
+官方实现可参阅 [Desktop 禁用流程](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/apps/desktop/src/project-manager.ts#L71-L78)、[环境保留规则](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/boot/app-boot/src/profile-sanitize.ts#L8-L34)、[模块查找顺序](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/boot/app-boot/src/profile-resolution/resolver.ts#L587-L633)与 [Web 启动依赖](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.5/packages/bundle/web-app/cordis.patch.yml#L189-L224)。
 
 ## 初始化与更新
 
