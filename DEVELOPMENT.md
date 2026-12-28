@@ -8,7 +8,7 @@
 
 ```powershell
 python -B scripts/check_version.py
-python -B scripts/check_version.py --tag v0.1.2-preview.27
+python -B scripts/check_version.py --tag v0.1.2-preview.28
 ```
 
 - 第一条读取工作区，核对 npm 包元数据、Core、排障 Skill、安装命令、版本说明、诊断文档和桌面组件清单。输出包含目录、分支、提交与修改状态。`dirty: true` 表示有未提交内容，版本检查通过也不能将这些内容归入当前提交。
